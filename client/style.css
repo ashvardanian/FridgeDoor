@@ -1,0 +1,71 @@
+:root {
+    color-scheme: light dark;
+    font: 1.125rem/1.5 system-ui, sans-serif;
+}
+
+body {
+    margin: 0;
+    padding: 1.5rem 3vw;
+}
+
+header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 2rem;
+}
+
+h1 {
+    margin: 0;
+    font-size: 1.5rem;
+}
+
+#search {
+    flex: 1 1 16rem;
+    padding: 0.6rem 1rem;
+    font: inherit;
+}
+
+#photos {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(14rem, 45%), 1fr));
+    gap: 0.75rem;
+}
+
+#photos button {
+    padding: 0;
+    border: 0;
+    background: none;
+    aspect-ratio: 1;
+    cursor: pointer;
+}
+
+#photos img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+:focus-visible {
+    outline: 4px solid CanvasText;
+    outline-offset: 2px;
+}
+
+#viewer {
+    max-width: 100vw;
+    max-height: 100vh;
+    padding: 0;
+    border: 0;
+    background: none;
+}
+
+#viewer::backdrop {
+    background: black;
+}
+
+#photo {
+    display: block;
+    max-width: 100vw;
+    max-height: 100vh;
+}

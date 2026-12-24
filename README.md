@@ -1,38 +1,53 @@
-#  USearch Images
+# FridgeDoor
 
-![USearch Images animated text to image multi-modal AI search](assets/usearch-images-slow.gif)
+FridgeDoor is becoming the media library of your home: photos stay in your own folders, and every browser on the home network, the TV included, can search and browse them.
+The server is written in Rust, the client in TypeScript, and nothing is uploaded anywhere.
 
-## Semantic Search Demo with [UForm][uform], [USearch][usearch], and [UCall][ucall]
+> 🚧 The server does not serve the client yet.
+> Today the Rust program finds identical photos across your folders, and the client builds on its own.
 
-- [x] Can run the GUI and the search part on the same or different server
-- [x] Comes with pre-constructed indexes for large datasets
-- [x] Supports text-to-image and image-to-image search
+## Finding Copies
 
-To start the StreamLit demo app locally, you need to download just a couple of files:
+Point it at any folders, and it lists the photos stored more than once, whatever their names:
 
 ```sh
-mkdir -p /data/unsplash-25k
-wget -O /data/unsplash-25k/images.txt https://huggingface.co/datasets/unum-cloud/gallery-unsplash-25k/resolve/main/images.txt
-wget -O /data/unsplash-25k/images.uform-vl-multilingual-v2.fbin https://huggingface.co/datasets/unum-cloud/gallery-unsplash-25k/resolve/main/images.uform-vl-multilingual-v2.fbin
-
-pip install -r requirements.txt
-streamlit run streamlit_app.py
+git clone https://github.com/ashvardanian/FridgeDoor
+cd FridgeDoor
+cargo run --release -- ~/Pictures /Volumes/Camera
 ```
 
-[uform]: https://github.com/unum-cloud/uform
-[usearch]: https://github.com/unum-cloud/usearch
-[ucall]: https://github.com/unum-cloud/ucall
+Your files are only read, never moved, changed or deleted.
+It reads and hashes sixteen files at a time with the multi-stream SHA-256 of [StringZilla](https://github.com/ashvardanian/StringZilla), and compares photos by the first half of that hash.
+Folders and files it can't read are named and skipped.
 
-## Datasets
+It needs [Rust](https://rustup.rs), CMake and a C compiler.
 
-The default dataset - Unsplash, contains less than 25'000 images.
-Still, the demo is easy to extend to other datasets, some of which we already embedded with UForm and indexed with USearch.
-All datasets are available on [Unum's HuggingFace page][unum-huggingface] and share an identical format:
+## Searching Photos
 
-- `images.txt` contains newline-delimited URLs or Base64-encoded data-URIs of images.
-- `images.<model>.fbin` contains a binary matrix of [UForm][uform] embedding for every image from `images.txt`.
-- `images.<model>.usearch` contains a binary [USearch][usearch] search index for fast kANN.
+The home server will combine four engines in one process, with no separate database to run:
 
-Additionally, some image-text paired datasets may provide `texts.txt`, `texts.<model>.fbin`, `texts.<model>.usearch`, following the same logic.
+- [UForm](https://github.com/unum-cloud/UForm) turns photos and phrases into comparable vectors, so "grandma's birthday cake" needs no tags.
+- [USearch](https://github.com/unum-cloud/USearch) finds the closest photos, by meaning and by place.
+- [UStore](https://github.com/unum-cloud/UStore) keeps previews, dates and pins together, in transactions.
+- [UCall](https://github.com/unum-cloud/UCall) serves every screen in the house, answering their searches in batches.
 
-[unum-huggingface]: https://huggingface.co/unum-cloud
+## TV Browsing
+
+The client is plain TypeScript with no interface framework, and it works with only the arrow keys, Enter and Escape, so a TV remote will be enough.
+Build it with [Node.js](https://nodejs.org):
+
+```sh
+cd client
+npm ci
+npm run build
+```
+
+## Repository Layout
+
+```text
+fridgedoor.rs   the program
+library.rs      finding photos and naming them by their contents
+client/         the pages every browser opens
+```
+
+The earlier Python demo, which searched public image datasets with Streamlit, remains in the Git history.

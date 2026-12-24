@@ -1,0 +1,31 @@
+[package]
+name = "fridgedoor"
+description = "The media library of your home, open in any browser on its network"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+readme = "README.md"
+repository = "https://github.com/ashvardanian/FridgeDoor"
+publish = false
+
+[dependencies]
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "db06dd459a8b2ed30105b68e286cda7b0303366d" }
+
+[[bin]]
+name = "fridgedoor"
+path = "fridgedoor.rs"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+fn_params_excessive_bools = "deny"
+needless_collect = "deny"
+redundant_clone = "deny"
+unnecessary_to_owned = "deny"
+inefficient_to_string = "deny"
+large_stack_arrays = "deny"

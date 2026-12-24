@@ -1,0 +1,15 @@
+{
+    "name": "fridgedoor-client",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "build": "tsc && esbuild client.ts --bundle --minify --target=es2020 --outfile=dist/client.js && cp index.html style.css dist/"
+    },
+    "devDependencies": {
+        "esbuild": "0.28.2",
+        "typescript": "7.1.2"
+    },
+    "allowScripts": {
+        "esbuild": false
+    }
+}

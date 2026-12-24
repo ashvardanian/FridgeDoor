@@ -1,24 +1,4 @@
-venv
-.streamlit
-images.*
-texts.*
-images*.*
-
-# Mac OS X
-*.DS_Store
-
-# Generated files
-*.o
-*.pyc
-
-# Python modules
-MANIFEST
-dist/
-build/
-
-# Backup files
-*~.nib
-
-# Dataset
-dataset
-data
+/target
+/client/node_modules
+/client/dist
+.DS_Store
