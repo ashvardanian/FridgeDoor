@@ -4,7 +4,6 @@ description = "The media library of your home, open in any browser on its networ
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-readme = "README.md"
 repository = "https://github.com/ashvardanian/FridgeDoor"
 publish = false
 
