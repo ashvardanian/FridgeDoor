@@ -64,6 +64,14 @@ h1 {
     background: black;
 }
 
+#similar {
+    position: fixed;
+    right: 1.5rem;
+    bottom: 1.5rem;
+    padding: 0.6rem 1rem;
+    font: inherit;
+}
+
 #photo {
     display: block;
     max-width: 100vw;

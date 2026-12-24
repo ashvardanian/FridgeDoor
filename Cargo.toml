@@ -9,7 +9,20 @@ repository = "https://github.com/ashvardanian/FridgeDoor"
 publish = false
 
 [dependencies]
-stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "db06dd459a8b2ed30105b68e286cda7b0303366d" }
+exif = { package = "kamadak-exif", version = "0.6.2" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4.6"
+
+# The only parts of the libraries to compile, as we call no others.
+# `.cargo/config.toml` narrows their types, metrics and modalities, which Cargo features can't.
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "cde00da6d51120dabc366f553c3b9a8dad7d1d17", default-features = false, features = ["std"] }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "db06dd459a8b2ed30105b68e286cda7b0303366d", default-features = false }
+ucall = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UCall", rev = "813e9d40a9c0bb560996c5bf5242b7db6a791c3b", default-features = false }
+uform = { version = "4.0.0-rc.1", git = "https://github.com/unum-cloud/UForm", rev = "21526f75474fb09f25610540217293febeda8587", default-features = false }
+usearch = { version = "3.0.0-rc.1", git = "https://github.com/unum-cloud/USearch", rev = "7726a1d0ec30fbab5fa2b2a4c7594004ca2c674e", default-features = false }
+ustore = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UStore", rev = "7a949606e90d9ed8f5d2a360e8e5632bbbf3f2ba", default-features = false, features = ["rocksdb"] }
 
 [[bin]]
 name = "fridgedoor"

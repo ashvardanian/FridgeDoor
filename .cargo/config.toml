@@ -1,0 +1,16 @@
+# The only parts of the engines to compile, as we call no others.
+[env]
+UFORM_ENCODER_DTYPES = "bf16"
+USEARCH_DENSE_DTYPES = "bf16"
+USEARCH_GEOSPATIAL_RELATIONS = ""
+USEARCH_SEQUENCE_METRICS = ""
+USEARCH_SHAPES_DTYPES = ""
+USEARCH_SHAPES_METRICS = ""
+USTORE_MODALITIES = "docs" # beside blobs, which are always compiled
+
+# UCall flushes its logs with `fdatasync`, which macOS exports without declaring.
+CXXFLAGS_aarch64-apple-darwin = "-Dfdatasync=fsync"
+
+# Homebrew keeps the codecs UForm names where the linker doesn't look, and the server starts without them.
+[target.aarch64-apple-darwin]
+rustflags = ["-L/opt/homebrew/lib", "-Clink-arg=-Wl,-dead_strip_dylibs"]

@@ -4,6 +4,8 @@
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>FridgeDoor</title>
+        <link rel="icon" href="icon.png">
+        <link rel="apple-touch-icon" href="icon.png">
         <link rel="stylesheet" href="style.css">
     </head>
     <body>
@@ -13,7 +15,10 @@
         </header>
         <p id="message" role="status"></p>
         <main id="photos"></main>
-        <dialog id="viewer" aria-label="Photo"><img id="photo" alt=""></dialog>
+        <dialog id="viewer" aria-label="Photo">
+            <img id="photo" alt="">
+            <button id="similar">Similar photos</button>
+        </dialog>
         <script src="client.js"></script>
     </body>
 </html>
