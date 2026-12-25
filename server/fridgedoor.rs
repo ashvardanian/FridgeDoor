@@ -1,6 +1,26 @@
-//! The home server: indexes photo folders, reading them and changing nothing, and serves them to every browser.
+//! The home server: indexes photo folders, reading them and changing nothing, and serves them to
+//! every browser.
+//!
+//! Two commands share the program: `serve` runs until a signal stops it, and `duplicates` only
+//! lists the photos stored more than once. The work of a running server is split between threads:
+//!
+//! - The main one answers most requests, from what the store and the index already hold.
+//! - One gathers the searches that arrive within 2 milliseconds and embeds their phrases together.
+//! - One waits for the language model, which may take seconds to read a question.
+//! - One scans the folders every ten minutes, and adds what changed.
+//!
+//! They share one [`Home`], and all of them stop once its `stopping` is set.
+//!
+//! File: server/fridgedoor.rs
+//! Author: Ash Vardanian
+//! Date: December 24, 2026
 
+#[cfg(test)]
+mod browsers;
+mod files;
+mod indexer;
 mod library;
+mod photo;
 mod places;
 mod question;
 mod reader;
@@ -20,7 +40,9 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use ucall::{Batch, Batching, Interface, Request, Server, Verb};
 
-use library::{Catalog, Failure, Home, Indexer, Library, find_photos, identify};
+use files::{find_photos, identify};
+use indexer::Indexer;
+use library::{Catalog, Library};
 use reader::Reader;
 use routes::Routes;
 use search::Search;
@@ -39,6 +61,20 @@ Options:
 
 /// How long new photos may wait to be noticed.
 const BETWEEN_SCANS: Duration = Duration::from_secs(600);
+
+/// Anything that can go wrong, for a person to read.
+pub type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// What every thread of the server shares.
+pub struct Home {
+    pub folders: Vec<PathBuf>,
+    pub library: Library,
+    pub search: Search,
+    /// What splits questions, or nothing to do so by fixed rules.
+    pub reader: Option<Reader>,
+    pub catalog: Catalog,
+    pub stopping: AtomicBool,
+}
 
 struct Settings {
     model: PathBuf,
@@ -117,15 +153,13 @@ fn parse_settings(mut arguments: impl Iterator<Item = PathBuf>) -> Result<Settin
 fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -> Result<(), Failure> {
     let library = Library::open(&settings.data.join("store"))?;
     let search = Search::open(&settings.model, &settings.data.join("indexes"), &library.database)?;
-    let (grids, screens) = (library.grids, library.screens);
-    let stopping = AtomicBool::new(false);
     let home = Home {
         folders: settings.folders.clone(),
         library,
         search,
         reader: settings.reader.clone().map(|address| Reader { address }),
         catalog: Catalog::default(),
-        stopping,
+        stopping: AtomicBool::new(false),
     };
 
     let routes = Routes::new(&home, &settings.names)?;
@@ -140,8 +174,8 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
     let pin = |server: &Server<'_>, request: Request| routes.pin(server, request);
     let unpin = |server: &Server<'_>, request: Request| routes.unpin(server, request);
     let surprise = |server: &Server<'_>, request: Request| routes.surprise(server, request);
-    let grid = |server: &Server<'_>, request: Request| routes.preview(server, request, grids);
-    let screen = |server: &Server<'_>, request: Request| routes.preview(server, request, screens);
+    let grid = |server: &Server<'_>, request: Request| routes.preview(server, request, home.library.grids);
+    let screen = |server: &Server<'_>, request: Request| routes.preview(server, request, home.library.screens);
     let original = |server: &Server<'_>, request: Request| routes.original(server, request);
 
     let mut folders = Vec::with_capacity(1 + settings.folders.len());
@@ -215,9 +249,9 @@ fn keep_indexing(home: &Home) -> Result<(), Failure> {
     let executor = uform::Executor::for_ram(&[], None, 0, 0)?;
     let mut indexer = Indexer::new(home, &executor)?;
     while !home.stopping.load(Ordering::Relaxed) {
-        let scanned = indexer.scan().and_then(|is_changed| match is_changed {
-            true => home.search.save(&home.library.database),
-            false => Ok(()),
+        let scanned = indexer.scan().and_then(|changed| match changed {
+            0 => Ok(()),
+            _ => home.search.save(&home.library.database),
         });
         if let Err(error) = scanned {
             eprintln!("Failed to index new photos: {error}");
@@ -248,213 +282,4 @@ fn list_duplicates(folders: &[PathBuf]) -> io::Result<()> {
     }
     writeln!(output, "{} photos, {copies} extra copies", photos.len())?;
     output.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::io::Read;
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::mpsc;
-
-    use signal_hook::consts::SIGUSR1;
-    use signal_hook::iterator::Handle;
-
-    use super::*;
-    use crate::testing::{Scratch, write_photo};
-
-    /// Stops the server even when an assertion fails, so the test never hangs.
-    struct Stopping(Handle);
-
-    impl Drop for Stopping {
-        fn drop(&mut self) {
-            self.0.close();
-        }
-    }
-
-    /// Sends one request, and answers the status and body of its reply.
-    fn ask(address: &str, verb: &str, path: &str, header: &str) -> (u16, Vec<u8>) {
-        let host = if header.starts_with("host:") {
-            String::new()
-        } else {
-            format!("host: {address}\r\n")
-        };
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "{verb} {path} HTTP/1.1\r\n{host}{header}\r\nconnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).unwrap();
-        let body = reply.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
-        let status = str::from_utf8(&reply[9..12]).unwrap().parse().unwrap();
-        (status, reply.split_off(body))
-    }
-
-    /// Pretends to run a language model that fails at the first question.
-    fn run_model() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            let split = r#"{"looks":"boats","place":"Paris","within_km":20,"when":null}"#;
-            let answer = serde_json::json!({ "choices": [{ "message": { "content": split } }] });
-            for (body, stream) in ["loading".to_string(), answer.to_string()]
-                .iter()
-                .zip(listener.incoming())
-            {
-                let mut stream = stream.unwrap();
-                let mut asked = Vec::new();
-                while !asked.ends_with(b"}") {
-                    let mut chunk = [0; 4096];
-                    let count = stream.read(&mut chunk).unwrap();
-                    asked.extend_from_slice(&chunk[..count]);
-                }
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        });
-        address
-    }
-
-    /// What a browser says of requests that other websites make.
-    const FOREIGN: [&str; 4] = [
-        "host: evil.example",
-        "sec-fetch-site: cross-site",
-        "origin: http://evil.example",
-        "origin: null",
-    ];
-
-    fn assert_only_own_pages_pin(address: &str, photo: &serde_json::Value) {
-        let pin = format!("/api/board/{}", photo["key"].as_str().unwrap());
-        let own = format!("origin: http://{address}\r\nsec-fetch-site: same-origin");
-        let unknown = format!("/api/board/{}", "0".repeat(32));
-        assert_eq!(ask(address, "PUT", &unknown, &own).0, 404);
-        for foreign in FOREIGN {
-            assert_eq!(ask(address, "PUT", &pin, foreign).0, 403, "{foreign}");
-        }
-        assert_eq!(ask(address, "GET", "/api/board", &own).1, b"[]");
-        let (status, board) = ask(address, "PUT", &pin, &own);
-        let board: serde_json::Value = serde_json::from_slice(&board).unwrap();
-        assert_eq!((status, &board[0]), (200, photo));
-        for foreign in FOREIGN {
-            assert_eq!(ask(address, "DELETE", &pin, foreign).0, 403, "{foreign}");
-        }
-        // All that forms and images can send without asking first.
-        for verb in ["GET", "POST", "HEAD"] {
-            assert_ne!(ask(address, verb, &pin, "accept: */*").0, 200, "{verb}");
-        }
-        assert_ne!(ask(address, "GET", "/api/board", &own).1, b"[]");
-        assert_eq!(ask(address, "DELETE", &pin, &own), (200, b"[]".to_vec()));
-    }
-
-    #[test]
-    fn browsers_get_photos_through_their_own_pages_only() {
-        let scratch = Scratch::new();
-        fs::create_dir_all(scratch.join("client")).unwrap();
-        fs::write(scratch.join("client/index.html"), "the page").unwrap();
-        for seed in 0..10 {
-            write_photo(&scratch.join(&format!("photos/{seed}.jpg")), seed, None);
-        }
-        let settings = Settings {
-            model: scratch.write_model(),
-            reader: Some(run_model()),
-            address: "127.0.0.1:0".into(),
-            names: vec!["fridge.local".into()],
-            data: scratch.join("data"),
-            client: scratch.join("client"),
-            folders: vec![scratch.join("photos")],
-        };
-        let mut signals = Signals::new([SIGUSR1]).unwrap();
-        let stopping = Stopping(signals.handle());
-        let (listening, address) = mpsc::channel();
-        thread::scope(|scope| {
-            let (stopping, settings, signals) = (stopping, &settings, &mut signals);
-            scope.spawn(move || {
-                serve(settings, signals, |address| {
-                    listening.send(address.to_string()).unwrap()
-                })
-                .unwrap();
-            });
-            let address = address.recv().unwrap();
-            let get = |path: &str, header: &str| ask(&address, "GET", path, header);
-            let photos = loop {
-                let (status, body) = get("/api/timeline", "accept: */*");
-                assert_eq!(status, 200);
-                let photos: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                if photos.as_array().unwrap().len() == 10 {
-                    break photos;
-                }
-                thread::sleep(Duration::from_millis(20));
-            };
-            let (status, found) = get("/api/search?text=caf%C3%A9+table", "accept: */*");
-            assert_eq!(status, 200);
-            let found: serde_json::Value = serde_json::from_slice(&found).unwrap();
-            assert_eq!(found.as_array().unwrap().len(), 10);
-            assert_eq!(get("/api/search?text=table&from=0&to=1", "accept: */*").1, b"[]");
-            assert_eq!(get("/api/search?text=%FF", "accept: */*").0, 400);
-            assert_eq!(get("/api/search?place=Vermont,+United+States", "accept: */*").1, b"[]");
-            let (_, newest) = get("/api/search?from=0", "accept: */*");
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&newest).unwrap(), photos);
-            let (_, reading) = get(
-                "/api/question?text=Dogs+in+Vermont+last+winter&now=1798113600",
-                "accept: */*",
-            );
-            let reading: serde_json::Value = serde_json::from_slice(&reading).unwrap();
-            assert_eq!(
-                (&reading["text"], &reading["place"]),
-                (&"Dogs".into(), &"Vermont, United States".into())
-            );
-
-            let (_, reading) = get("/api/question?text=anything&now=1798113600", "accept: */*");
-            let reading: serde_json::Value = serde_json::from_slice(&reading).unwrap();
-            assert_eq!(
-                (&reading["text"], &reading["within"]),
-                (&"boats".into(), &20.0.into()),
-                "the model answers the second question"
-            );
-
-            let key = photos[0]["key"].as_str().unwrap();
-            let (status, similar) = get(&format!("/api/similar/{key}"), "accept: */*");
-            let similar: serde_json::Value = serde_json::from_slice(&similar).unwrap();
-            assert_eq!((status, &similar[0]["key"]), (200, &photos[0]["key"]));
-            for size in ["grid", "screen"] {
-                let (status, preview) = get(&format!("/media/{key}/{size}"), "accept: */*");
-                assert_eq!((status, &preview[..2]), (200, &[0xFF, 0xD8][..]));
-            }
-            let (status, original) = get(&format!("/media/{key}/original"), "accept: */*");
-            assert_eq!(status, 200);
-            assert!((0..10).any(|seed| fs::read(scratch.join(&format!("photos/{seed}.jpg"))).unwrap() == original));
-            assert_eq!(
-                get(&format!("/media/{}/original", "0".repeat(32)), "accept: */*").0,
-                404
-            );
-
-            assert_eq!(get("/", "sec-fetch-site: cross-site"), (200, b"the page".to_vec()));
-            assert_eq!(get("/%2e%2e/model.safetensors", "accept: */*").0, 404);
-            assert_eq!(get("/../model.safetensors", "accept: */*").0, 404);
-            assert_eq!(get("/api/status", "host: fridge.local:8545").0, 200);
-
-            assert_only_own_pages_pin(&address, &photos[0]);
-            for foreign in FOREIGN {
-                for path in [
-                    "/api/status",
-                    "/api/board",
-                    "/api/board/surprise",
-                    "/api/timeline",
-                    "/api/search?text=table",
-                    "/api/question?text=table&now=0",
-                    "/api/photos/0",
-                    "/media/0/original",
-                ] {
-                    assert_eq!(get(path, foreign).0, 403, "{path} with {foreign}");
-                }
-            }
-            drop(stopping);
-        });
-    }
 }

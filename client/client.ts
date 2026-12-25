@@ -1,3 +1,14 @@
+/**
+ *  @file client/client.ts
+ *  @author Ash Vardanian
+ *  @date December 24, 2026
+ *  @brief Opens the page that the address asks for, and wires up the controls all pages share.
+ *
+ *  The part of the address after `#` is the whole state: a question with its corrections, a photo
+ *  to find others like, or neither for the library. So links can be shared, and going back works as
+ *  in any website. Opening a page aborts whatever the last one still loads.
+ */
+
 import { nameMonths, showLibrary } from "./library";
 import { type Photo, ask, element, spell, stopIfAborted, tile } from "./photos";
 import { addressOf, answer } from "./question";

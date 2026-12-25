@@ -46,7 +46,7 @@ Then run it from the root of the repository, where it finds the built pages in `
   With `&within=`, photos at most that many kilometers from a town count too.
   Without a text it returns the newest ones.
 - A question takes `?text=` and `&now=`, the time by the asker's clock, and answers the text, place, distance and dates to search for.
-  It is up to 300 bytes long, and takes up to 10 seconds with a slow model.
+  It is up to 300 bytes long, and takes up to 30 seconds with a slow model.
   Places are full names, such as `Vermont, United States`.
 - Similar photos are also 100, starting with the photo itself.
 - The board is in the order photos were pinned, `PUT` pins one, `DELETE` unpins it, and both return the new board.
@@ -55,7 +55,7 @@ Then run it from the root of the repository, where it finds the built pages in `
 - Times are in seconds since 1970 by the camera's own clock.
 
 The reader is any server with the `/v1/chat/completions` address that can keep its answers to a JSON schema, such as the one of llama.cpp.
-It gets nothing but the question, and when it fails, fixed rules read the question instead.
+It gets nothing but the question and the date, and when it fails, the question is matched by looks alone.
 
 Requests from other websites, and for names the server wasn't given, are refused.
 

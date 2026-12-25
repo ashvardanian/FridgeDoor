@@ -1,4 +1,17 @@
-import { type Photo, ask, countPhotos, element, icon, now, preview, stopIfAborted } from "./photos";
+/**
+ *  @file client/question.ts
+ *  @author Ash Vardanian
+ *  @date December 25, 2026
+ *  @brief Answers a question: shows what looks like it at once, then only the photos that fit its
+ *  place and dates.
+ *
+ *  A language model reads the question on the server, which takes a second or more, so photos
+ *  matched by looks alone come first. What was understood is shown as chips, and a tap on a place
+ *  or a date corrects it. When nothing fits, it offers the photos that miss only one of the
+ *  conditions.
+ */
+
+import { DAY, type Photo, ask, countPhotos, element, icon, now, preview, stopIfAborted } from "./photos";
 
 /** What the server understood of a question. */
 interface Reading {
@@ -11,7 +24,6 @@ interface Reading {
     within: number | null;
     from: number | null;
     to: number | null;
-    said_dates: string | null;
 }
 
 /** What the address asks for: a question, and what was corrected in its reading. */
@@ -38,7 +50,7 @@ const apply = element<HTMLButtonElement>("apply");
 
 /** Reading takes a model, so a question is read once a day, as “yesterday” moves. */
 const readings = new Map<string, Reading>();
-const keyOf = (question: string) => `${Math.floor(now() / 86_400)} ${question}`;
+const keyOf = (question: string) => `${Math.floor(now() / DAY)} ${question}`;
 
 export function addressOf({ question, place, dates }: Asked) {
     const address = new URLSearchParams({ question });
@@ -51,13 +63,12 @@ export function addressOf({ question, place, dates }: Asked) {
 export async function answer(asked: Asked, show: (photos: Photo[]) => void, signal: AbortSignal) {
     closest.replaceChildren();
     const known = readings.get(keyOf(asked.question));
-    let isNarrowed = false;
-    const plain = known ? undefined : find({ text: asked.question }, signal).then((photos) => {
-        if (!isNarrowed && !signal.aborted) show(photos);
-        return photos;
-    });
+    // Stops the search by looks alone once a narrower one replaces it, or its page is left.
+    const early = new AbortController();
+    signal.addEventListener("abort", () => early.abort());
+    const plain = known ? undefined : find({ text: asked.question }, early.signal);
     // Its failure matters only when nothing narrower replaces it.
-    plain?.catch(() => {});
+    plain?.then(show, () => {});
     if (!known) {
         chips.replaceChildren(chip("looks", asked.question), waiting("place", "Place"), waiting("date", "Date"));
         count.textContent = "Finding the place and dates";
@@ -70,7 +81,7 @@ export async function answer(asked: Asked, show: (photos: Photo[]) => void, sign
         chips.replaceChildren(chip("looks", text));
         const photos = await (plain && text === asked.question ? plain : find({ text }, signal));
         stopIfAborted(signal);
-        isNarrowed = true;
+        early.abort();
         show(photos);
         count.textContent = countPhotos(photos.length);
         return;
@@ -80,7 +91,7 @@ export async function answer(asked: Asked, show: (photos: Photo[]) => void, sign
     describe(reading, wanted, asked);
     const photos = await find(wanted, signal);
     stopIfAborted(signal);
-    isNarrowed = true;
+    early.abort();
     show(photos);
     count.textContent = photos.length ? countPhotos(photos.length) : "";
     if (!photos.length) await suggest(wanted, asked, signal);
@@ -97,7 +108,7 @@ async function read(question: string, signal: AbortSignal) {
     }
 }
 
-type Wanted = Partial<Pick<Reading, "text" | "place" | "within" | "from" | "to" | "said_dates">>;
+type Wanted = Partial<Pick<Reading, "text" | "place" | "within" | "from" | "to">>;
 
 const hasDates = ({ from, to }: Wanted) => from != null || to != null;
 
@@ -106,7 +117,7 @@ function correct(reading: Reading, { question, place, dates }: Asked): Wanted {
     const wanted: Wanted = { ...reading, place: place === ANY ? null : place ?? reading.place };
     // Only the place that was read has a distance around it.
     if (wanted.place !== reading.place) wanted.within = null;
-    if (dates === ANY) Object.assign(wanted, { from: null, to: null, said_dates: null });
+    if (dates === ANY) Object.assign(wanted, { from: null, to: null });
     if (!wanted.text && !wanted.place && !hasDates(wanted)) wanted.text = question;
     return wanted;
 }
@@ -138,8 +149,8 @@ function describe(reading: Reading, wanted: Wanted, asked: Asked) {
     if (hasDates(reading)) {
         const isDated = hasDates(wanted);
         const button = chip("date", isDated ? spellDates(wanted) : "Any date", "button");
-        button.onclick = () => choose("Date", reading.said_dates, isDated ? null : ANY, [
-            { name: spellDates(reading), value: null, icon: "date" },
+        button.onclick = () => choose("Date", null, isDated ? null : ANY, [
+            { name: capitalize(spellDates(reading)), value: null, icon: "date" },
             { name: "Any date", value: ANY, icon: "anywhere" },
         ], (dates) => (location.hash = addressOf({ ...asked, dates })));
         found.push(button);
@@ -200,9 +211,10 @@ const invite = ({ count }: Choice) => (count == null ? "Show photos" : `Show ${c
 
 /** Offers the photos that miss only one of the conditions, or all of them when each row would be empty. */
 async function suggest(wanted: Wanted, asked: Asked, signal: AbortSignal) {
-    const { text, place, said_dates: said } = wanted;
+    const { text, place } = wanted;
     const looks = capitalize(text || "photos");
-    const dates = hasDates(wanted) ? said ?? spellDates(wanted) : "";
+    const isBetween = wanted.from != null && wanted.to != null;
+    const dates = hasDates(wanted) ? `${isBetween ? " from" : ""} ${spellDates(wanted)}` : "";
     const anyDate = { ...wanted, from: null, to: null };
     const anywhere = { ...wanted, place: null };
     const near = place ? ` ${wanted.within ? "near" : "in"} ${shorten(place)}` : "";
@@ -210,7 +222,7 @@ async function suggest(wanted: Wanted, asked: Asked, signal: AbortSignal) {
     const options: { title: string; wanted: Wanted; asked: Asked }[] = [];
     if (dates) options.push({ title: `${looks}${near}, any date`, wanted: anyDate, asked: { ...asked, dates: ANY } });
     if (place) options.push({
-        title: `${looks}${dates && ` ${dates}`}, anywhere`,
+        title: `${looks}${dates}, anywhere`,
         wanted: anywhere,
         asked: { ...asked, place: ANY },
     });
@@ -221,9 +233,8 @@ async function suggest(wanted: Wanted, asked: Asked, signal: AbortSignal) {
     }
     stopIfAborted(signal);
 
-    const from = place ? ` ${wanted.within ? "near" : "from"} ${shorten(place)}` : /^(in|on|from|during|since|before|after|between|at)\b/i.test(dates) ? "" : " from";
     const sentence = document.createElement("h2");
-    sentence.textContent = `No photos${from}${dates && ` ${dates}`}`;
+    sentence.textContent = `No photos${near}${dates}`;
     const found = rows.filter((row) => row !== undefined);
     const lead = document.createElement("p");
     lead.textContent = found.length ? "These are close:" : "Try describing it in other words.";
@@ -248,7 +259,7 @@ const spellPlace = ({ place, within }: Wanted) =>
 const shorten = (place: string) => place.split(",")[0];
 const capitalize = (text: string) => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
-/** Spells dates as whole years or months where they are, like “Dec 2025 – Feb 2026”. */
+/** Spells dates as whole years or months where they are, like “Dec 2025 – Feb 2026” or “since 2022”. */
 function spellDates({ from, to }: Wanted) {
     const start = new Date((from ?? 0) * 1000);
     const end = new Date((to ?? 0) * 1000);
@@ -262,6 +273,6 @@ function spellDates({ from, to }: Wanted) {
         timeZone: "UTC",
     });
     const last = new Date(end.getTime() - 1000);
-    if (from == null) return `Until ${format.format(last)}`;
-    return to == null ? `Since ${format.format(start)}` : format.formatRange(start, last);
+    if (from == null) return `until ${format.format(last)}`;
+    return to == null ? `since ${format.format(start)}` : format.formatRange(start, last);
 }

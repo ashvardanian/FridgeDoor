@@ -18,8 +18,8 @@ Each part of the question it understood is shown, and the place or the dates can
 - Everything else is matched by looks, so "birthday cake" needs no tags or albums.
 
 A small language model on your own computer splits the question, so it can be rambling or in another language.
-The model only copies out words, and the server looks up the places and counts the dates.
-Without one, fixed rules read simple questions in English.
+It answers what to look for, where and between which dates, and the server looks up the place and filters the photos.
+Without one, questions are matched by looks alone.
 
 ## Design Goals
 
@@ -34,13 +34,17 @@ Without one, fixed rules read simple questions in English.
 FridgeDoor/
 ├── server/                the program that finds, stores and serves photos
 │   ├── fridgedoor.rs      its commands and settings
-│   ├── library.rs         finding, decoding and storing photos
+│   ├── files.rs           finding photos and recognizing copies
+│   ├── photo.rs           decoding photos and what cameras wrote in them
+│   ├── indexer.rs         keeping up with changes in the folders
+│   ├── library.rs         storing photos, and listing the timeline and the board
 │   ├── search.rs          the model and the index
-│   ├── question.rs        looking up the place and dates of a question
+│   ├── question.rs        what a question looks for, and where
 │   ├── reader.rs          asking the language model to split it
 │   ├── places.rs          naming where photos were taken
 │   ├── places.tsv         the towns and regions of the world
 │   ├── routes.rs          answers to the browsers
+│   ├── browsers.rs        testing the whole server as browsers do
 │   ├── testing.rs         a model and photos made up for the tests
 │   ├── Cargo.toml         the libraries it uses
 │   └── README.md          its options and addresses

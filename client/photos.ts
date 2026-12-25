@@ -1,8 +1,21 @@
+/**
+ *  @file client/photos.ts
+ *  @author Ash Vardanian
+ *  @date December 25, 2026
+ *  @brief What every page needs: asking the server, spelling dates and showing previews.
+ *
+ *  Cameras write no time zone, so their times are counted and spelled as if they were UTC. The
+ *  clock of this screen is shifted the same way before the two are compared.
+ */
+
 export interface Photo {
     key: string;
     /** When it was taken by the camera's own clock, in seconds since 1970. */
     captured: number;
 }
+
+/** In seconds. */
+export const DAY = 24 * 60 * 60;
 
 export const element = <Kind extends HTMLElement>(id: string) => document.getElementById(id) as Kind;
 

@@ -1,4 +1,17 @@
 //! Finds photos by meaning, over an index that the store can always rebuild.
+//!
+//! UForm turns photos and phrases into comparable embeddings, and USearch finds the closest ones.
+//! The embeddings are in the store, under a name made from the hash of the model, so another model
+//! starts over without mixing with this one. The index file is named by the commit it holds: a
+//! start loads it and adds the newer embeddings, or builds it again when that isn't possible.
+//!
+//! Without limits the index is walked, which is fast and nearly exact. With limits on dates or
+//! places every embedding is compared, as a walk could end before it reaches the few photos that
+//! fit.
+//!
+//! File: server/search.rs
+//! Author: Ash Vardanian
+//! Date: December 24, 2026
 
 use std::fs;
 use std::io;
@@ -12,7 +25,9 @@ use usearch::{
 };
 use ustore::{Arena, CollectionID, CommitStamp, Database, KeyRange, Matching, Modality, Status};
 
-use crate::library::{Catalog, Digits, Failure, Key, Shown, find_or_create};
+use crate::Failure;
+use crate::files::{Digits, Key};
+use crate::library::{Catalog, Shown, find_or_create};
 
 /// How many photos one search answers with.
 const PHOTOS_PER_SEARCH: usize = 100;
@@ -45,6 +60,12 @@ impl Limits {
     fn are_set(&self) -> bool {
         self.photos.is_some() || self.dates != (i64::MIN..i64::MAX)
     }
+}
+
+/// Whether the store still knows what changed since the index was saved.
+enum History {
+    Kept,
+    Forgotten,
 }
 
 /// A model, the embeddings it made of the photos, and the index over them.
@@ -80,10 +101,10 @@ impl Search {
             match DenseIndex::load_ram(&path) {
                 Ok(index) => {
                     search.index = index;
-                    if search.catch_up(database, commit)? {
-                        return Ok(search);
+                    match search.catch_up(database, commit)? {
+                        History::Kept => return Ok(search),
+                        History::Forgotten => search.index = empty_index(dimensions)?,
                     }
-                    search.index = empty_index(dimensions)?;
                 }
                 Err(error) => eprintln!("Rebuilding the index, as {} can't be loaded: {error}", path.display()),
             }
@@ -93,17 +114,17 @@ impl Search {
         Ok(search)
     }
 
-    /// Indexes the embeddings committed after `saved`, or answers `false` once the store forgot which those are.
-    fn catch_up(&self, database: &Database, saved: u64) -> Result<bool, Failure> {
+    /// Indexes the embeddings committed after `saved`, as long as the store remembers which those are.
+    fn catch_up(&self, database: &Database, saved: u64) -> Result<History, Failure> {
         let mut arena = Arena::new()?;
         let mut feed = match database.changes_cursor(self.embeddings, CommitStamp(saved)) {
-            Err(error) if error.status == Status::WriteConflict => return Ok(false),
+            Err(error) if error.status == Status::WriteConflict => return Ok(History::Forgotten),
             feed => feed?,
         };
         loop {
             let changes = feed.next_pairs(EMBEDDINGS_AT_ONCE, &mut arena)?;
             if changes.is_empty() {
-                return Ok(true);
+                return Ok(History::Kept);
             }
             self.insert_stored(changes.keys(), |row| changes.value(row))?;
         }
@@ -248,4 +269,38 @@ fn saved_indexes(folder: &Path) -> io::Result<impl Iterator<Item = (u64, PathBuf
             .ok()?;
         Some((commit, entry.path()))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Scratch, open_home};
+
+    #[test]
+    fn searches_fill_a_whole_page() {
+        let scratch = Scratch::new();
+        scratch.write_model();
+        let home = open_home(&scratch);
+        let photos = (0..300_u128).map(u128::to_be_bytes);
+        let embeddings: Vec<f32> = (0..300 * home.search.dimensions).map(|at| (at as f32).sin()).collect();
+        home.search.insert(photos.clone(), &embeddings).unwrap();
+        photos.for_each(|key| {
+            home.catalog.show(
+                key,
+                Shown {
+                    captured: 0,
+                    file: key,
+                    scan: 0,
+                },
+            )
+        });
+
+        let mut page = Vec::new();
+        let mut arena = usearch::Arena::new().unwrap();
+        let query = &embeddings[..home.search.dimensions];
+        home.search
+            .find(query, &Limits::default(), &home.catalog, &mut page, &mut arena)
+            .unwrap();
+        assert_eq!(page.len(), 100);
+    }
 }

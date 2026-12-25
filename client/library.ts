@@ -1,10 +1,19 @@
-import { type Photo, ask, element, now, spell, tile } from "./photos";
+/**
+ *  @file client/library.ts
+ *  @author Ash Vardanian
+ *  @date December 25, 2026
+ *  @brief All photos day by day, the newest first, loading older ones as the end comes near.
+ *
+ *  Days are counted on the clock of the camera, and "Today" on the clock of this screen, so a
+ *  library left open overnight starts over.
+ */
+
+import { DAY, type Photo, ask, element, now, spell, tile } from "./photos";
 
 const library = element<HTMLElement>("library");
 const message = element<HTMLElement>("message");
 const month = element<HTMLElement>("month");
 
-const DAY = 24 * 60 * 60;
 const dayOf = (captured: number) => Math.floor(captured / DAY);
 let loading = new AbortController();
 let shownOn = 0;

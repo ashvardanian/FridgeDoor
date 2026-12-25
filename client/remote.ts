@@ -1,3 +1,13 @@
+/**
+ *  @file client/remote.ts
+ *  @author Ash Vardanian
+ *  @date December 24, 2026
+ *  @brief Moves the focus with arrow keys, so a TV remote reaches everything.
+ *
+ *  It picks the closest link, button or field in the direction of the key. Left and right stay in
+ *  their row, and up and down prefer whatever is straight ahead.
+ */
+
 /** Moves the focus to whatever lies in the direction of an arrow key, as a TV remote needs. */
 export function followRemote(goBack: () => void) {
     addEventListener("keydown", (event) => {

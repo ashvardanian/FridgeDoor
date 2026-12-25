@@ -1,4 +1,13 @@
 //! Names where photos were taken, by the closest town of GeoNames.
+//!
+//! The table in `places.tsv` is built into the program, so no position ever leaves the server. It
+//! lists every region and the towns of more than 1,000 people. Full names end with the wider ones,
+//! as in "Burlington, Vermont, United States", so one name can be checked to be inside another by
+//! its end.
+//!
+//! File: server/places.rs
+//! Author: Ash Vardanian
+//! Date: December 25, 2026
 
 use std::sync::LazyLock;
 

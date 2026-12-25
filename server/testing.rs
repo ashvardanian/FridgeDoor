@@ -1,15 +1,28 @@
 //! A model, photos and folders made up for the tests.
+//!
+//! The model has random weights in the layout of a UForm checkpoint, so tests need no download. It
+//! gives the same embedding to the same photo, and its matches mean nothing else.
+//!
+//! File: server/testing.rs
+//! Author: Ash Vardanian
+//! Date: December 24, 2026
 
 use std::fmt::Write;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use exif::experimental::Writer;
 use exif::{Field, In, Rational, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageEncoder, RgbImage};
+use ustore::Arena;
+
+use crate::Home;
+use crate::files::Key;
+use crate::library::{Catalog, Library};
+use crate::search::Search;
 
 /// A folder of its own for one test, removed when dropped.
 pub struct Scratch(PathBuf);
@@ -107,6 +120,7 @@ fn tiny_model() -> Vec<u8> {
 
 /// Writes a wide JPEG whose colors and stripes follow from `seed`, as a phone held upright would store it.
 pub fn write_photo(path: &Path, seed: u32, taken: Option<&str>) {
+    // Multiplying by the golden ratio of 32 bits spreads close seeds into distant colors.
     let color = |shift: u32| (seed.wrapping_mul(2_654_435_761) >> shift) as u8;
     let pixels = RgbImage::from_fn(640, 480, |column, row| {
         match (column / (8 + seed % 7 * 8) + row / 60) % 2 {
@@ -147,4 +161,31 @@ fn write_exif(taken: &str) -> Vec<u8> {
     let mut file = Cursor::new(Vec::new());
     writer.write(&mut file, false).unwrap();
     file.into_inner()
+}
+
+pub fn open_home(scratch: &Scratch) -> Home {
+    let library = Library::open(&scratch.join("store")).unwrap();
+    let search = Search::open(
+        &scratch.join("model.safetensors"),
+        &scratch.join("indexes"),
+        &library.database,
+    )
+    .unwrap();
+    let folders = vec![scratch.join("photos")];
+    Home {
+        folders,
+        library,
+        search,
+        reader: None,
+        catalog: Catalog::default(),
+        stopping: AtomicBool::new(false),
+    }
+}
+
+pub fn board(home: &Home) -> Vec<Key> {
+    let mut page = Vec::new();
+    home.library
+        .read_board(&home.catalog, &mut page, &mut Arena::new().unwrap())
+        .unwrap();
+    page.into_iter().map(|(key, _)| key).collect()
 }

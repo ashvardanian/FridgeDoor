@@ -1,4 +1,17 @@
 //! Answers the browsers of the home, and nobody else's.
+//!
+//! A photo library without accounts is protected only by where requests come from. Every request
+//! must name the server by an address it knows, which stops websites that point their own names at
+//! it, and all but the pages themselves must come from those pages. Everything else is refused
+//! before it reaches the store.
+//!
+//! Searches and questions come in batches, each on a thread of its own, and everything else on the
+//! main one. Answers are written into buffers kept between requests, behind a lock that only
+//! questions compete for.
+//!
+//! File: server/routes.rs
+//! Author: Ash Vardanian
+//! Date: December 24, 2026
 
 use std::io::Write;
 use std::net::IpAddr;
@@ -11,10 +24,12 @@ use ucall::{Batch, Deferred, HTTPStatus, PathRange, PercentMode, Refused, ReplyP
 use ucall::{Status, decode_percent};
 use ustore::{Arena, BlobsVerbs, CollectionID, DocsVerbs, FieldAddress, Json, Text};
 
-use crate::library::{Digits, Failure, Home, Key, parse_key};
+use crate::files::{Digits, Key, parse_key};
+use crate::library::Pinned;
 use crate::places::PLACES;
-use crate::question::Question;
+use crate::question::Said;
 use crate::search::{Limits, find_newest, parse_embedding};
+use crate::{Failure, Home};
 
 /// The position of the client's folder among the served ones, with the photo folders after it.
 const CLIENT: usize = 0;
@@ -22,8 +37,8 @@ const CLIENT: usize = 0;
 /// How many bytes of a question are read, as every word may name one of many places.
 const LONGEST_QUESTION: usize = 300;
 
-/// The times an asker's clock may show, far from overflowing.
-const CLOCKS: Range<i64> = 0..1 << 40;
+/// The times an asker's clock may show, up to the year 6325, as calendars end with 9999.
+const CLOCKS: Range<i64> = 0..1 << 37;
 
 const JSON: &str = "content-type: application/json";
 /// A photo's address names its contents, so what it answers never changes.
@@ -178,9 +193,9 @@ impl<'home> Routes<'home> {
 
     /// Splits questions into what to match by looks, and the places and dates to search within.
     pub fn question(&self, server: &Server<'_>, batch: Batch<'_>) {
-        let (mut requests, mut texts) = (Vec::new(), Vec::new());
+        let (mut requests, mut questions) = (Vec::new(), Vec::new());
         for request in batch {
-            if !self.is_addressed(server, &request) || !is_from_own_pages(server, &request) {
+            if !self.is_from_own_pages(server, &request) {
                 refuse(server, request);
                 continue;
             }
@@ -191,8 +206,8 @@ impl<'home> Routes<'home> {
                 finish(server.reply_error(request, HTTPStatus::BAD_REQUEST, "no question to read"));
                 continue;
             };
-            requests.push((request, now));
-            texts.push(text);
+            requests.push(request);
+            questions.push((text, now));
         }
         if requests.is_empty() {
             return;
@@ -201,23 +216,22 @@ impl<'home> Routes<'home> {
             .home
             .reader
             .as_ref()
-            .map(|reader| reader.read(&texts, &self.home.stopping));
+            .map(|reader| reader.read(&questions, &self.home.stopping));
         let said = read.transpose().unwrap_or_else(|error| {
-            eprintln!("Reading questions by rules, as the model can't be asked: {error}");
+            eprintln!("Matching questions by looks alone, as the model can't be asked: {error}");
             None
         });
         let mut said = said.unwrap_or_default().into_iter();
-        for ((request, now), text) in requests.into_iter().zip(&texts) {
+        for (request, (text, _)) in requests.into_iter().zip(questions) {
             let said = said.next().flatten();
-            let question = match &said {
-                Some(said) => Question::split(said, text, now),
-                None => Question::new(text, now),
-            };
+            let said = said.unwrap_or_else(|| Said {
+                looks: text,
+                ..Said::default()
+            });
             self.answer(server, request, JSON, |_, buffers| {
-                let dates = question.dates.clone().unwrap_or(i64::MIN..i64::MAX);
                 let Home { library, catalog, .. } = self.home;
-                let taken = library.count_places(catalog, &dates, &mut buffers.stored)?;
-                serde_json::to_writer(&mut buffers.body, &question.read(&taken))?;
+                let taken = library.count_places(catalog, &said.seconds(), &mut buffers.stored)?;
+                serde_json::to_writer(&mut buffers.body, &said.read(&taken))?;
                 Ok(HTTPStatus::OK)
             });
         }
@@ -236,8 +250,8 @@ impl<'home> Routes<'home> {
             };
             let Home { library, catalog, .. } = self.home;
             match library.pin(catalog, key, &mut buffers.stored)? {
-                true => self.write_board(buffers),
-                false => Ok(HTTPStatus::NOT_FOUND),
+                Pinned::OnBoard => self.write_board(buffers),
+                Pinned::NotShown => Ok(HTTPStatus::NOT_FOUND),
             }
         });
     }
@@ -288,7 +302,7 @@ impl<'home> Routes<'home> {
 
     /// Sends a photo's own file from the folder it lives in.
     pub fn original(&self, server: &Server<'_>, request: Request) {
-        if !self.is_addressed(server, &request) || !is_from_own_pages(server, &request) {
+        if !self.is_from_own_pages(server, &request) {
             return refuse(server, request);
         }
         match self.find_original(server, &request) {
@@ -299,13 +313,11 @@ impl<'home> Routes<'home> {
     }
 
     fn find_original(&self, server: &Server<'_>, request: &Request) -> Result<Option<(usize, String)>, Failure> {
-        let Some(key) = self.shown_photo(server, request) else {
+        let Home { library, catalog, .. } = self.home;
+        let key = parse_photo(server, request);
+        let Some(photo) = key.and_then(|key| catalog.photos.read().unwrap().get(&key).copied()) else {
             return Ok(None);
         };
-        let Some(photo) = self.home.catalog.photos.read().unwrap().get(&key).copied() else {
-            return Ok(None);
-        };
-        let library = &self.home.library;
         let path = [FieldAddress::new(photo.file.into(), "path")];
         let mut buffers = self.buffers.lock().unwrap();
         let found = library
@@ -327,7 +339,7 @@ impl<'home> Routes<'home> {
         searches.offsets.clear();
         searches.offsets.push(0);
         for request in batch {
-            if !self.is_addressed(server, &request) || !is_from_own_pages(server, &request) {
+            if !self.is_from_own_pages(server, &request) {
                 refuse(server, request);
                 continue;
             }
@@ -389,7 +401,7 @@ impl<'home> Routes<'home> {
         content_type: &str,
         fill: impl FnOnce(&Request, &mut Buffers) -> Result<HTTPStatus, Failure>,
     ) {
-        if !self.is_addressed(server, &request) || !is_from_own_pages(server, &request) {
+        if !self.is_from_own_pages(server, &request) {
             return refuse(server, request);
         }
         let mut buffers = self.buffers.lock().unwrap();
@@ -463,16 +475,18 @@ impl<'home> Routes<'home> {
             || name.eq_ignore_ascii_case("localhost")
             || self.names.iter().any(|known| known.eq_ignore_ascii_case(name))
     }
-}
 
-/// Whether a request comes from the server's own pages, as far as the browser tells.
-fn is_from_own_pages(server: &Server<'_>, request: &Request) -> bool {
-    let header = |name| server.request_header(request, name).ok();
-    let is_own_origin = header("origin").is_none_or(|origin| {
-        let host = origin.strip_prefix(b"http://").or(origin.strip_prefix(b"https://"));
-        host.is_some() && host == header("host")
-    });
-    is_own_origin && header("sec-fetch-site").is_none_or(|site| site == b"same-origin" || site == b"none")
+    /// Whether a request for this server comes from its own pages, as far as the browser tells.
+    fn is_from_own_pages(&self, server: &Server<'_>, request: &Request) -> bool {
+        let header = |name| server.request_header(request, name).ok();
+        let is_own_origin = header("origin").is_none_or(|origin| {
+            let host = origin.strip_prefix(b"http://").or(origin.strip_prefix(b"https://"));
+            host.is_some() && host == header("host")
+        });
+        self.is_addressed(server, request)
+            && is_own_origin
+            && header("sec-fetch-site").is_none_or(|site| site == b"same-origin" || site == b"none")
+    }
 }
 
 fn parse_photo(server: &Server<'_>, request: &Request) -> Option<Key> {
@@ -533,12 +547,15 @@ fn parse_second(server: &Server<'_>, request: &Request, name: &str) -> Option<Op
 fn reply_photos(server: &Server<'_>, request: Request, photos: &[(Key, i64)], body: &mut Vec<u8>) {
     body.clear();
     match write_photos(photos, body) {
-        Ok(()) => finish(server.reply_content(request, HTTPStatus::OK, &[JSON.into(), OWN_PAGES_ONLY.into()], body)),
+        Ok(()) => {
+            let headers = [JSON.into(), "cache-control: no-store".into(), OWN_PAGES_ONLY.into()];
+            finish(server.reply_content(request, HTTPStatus::OK, &headers, body));
+        }
         Err(error) => fail(server, request, &error.into()),
     }
 }
 
-/// Reads a place in the timeline, spelled like `1719843600.` and a photo's key.
+/// Reads a place in the timeline, spelled as seconds since 1970, a dot and a photo's key.
 fn parse_position(text: &[u8]) -> Option<(i64, Key)> {
     let (captured, key) = str::from_utf8(text).ok()?.split_once('.')?;
     Some((captured.parse().ok()?, parse_key(key.as_bytes())?))
