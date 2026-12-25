@@ -1,0 +1,25 @@
+services:
+  fridgedoor:
+    build: .
+    command: >
+      serve --model /model.safetensors --reader http://reader:8080
+      --address 0.0.0.0:8545 --client /client --data /data /photos
+    ports: ["${ADDRESS:-127.0.0.1}:8545:8545"]
+    volumes:
+      - ${MODEL:-./model.safetensors}:/model.safetensors:ro
+      - ${PHOTOS:?names the folder with your photos}:/photos:ro
+      - library:/data
+    restart: unless-stopped
+
+  # Splits questions into looks, places and dates, and may be left out.
+  reader:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: >
+      --hf-repo ggml-org/gemma-4-E2B-it-GGUF:Q4_0 --no-mmproj
+      --host 0.0.0.0 --ctx-size 4096 --parallel 2 --no-webui
+    volumes: ["models:/root/.cache"]
+    restart: unless-stopped
+
+volumes:
+  library:
+  models:

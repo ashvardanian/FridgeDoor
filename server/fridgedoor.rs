@@ -1,6 +1,9 @@
 //! The home server: indexes photo folders, reading them and changing nothing, and serves them to every browser.
 
 mod library;
+mod places;
+mod question;
+mod reader;
 mod routes;
 mod search;
 #[cfg(test)]
@@ -18,6 +21,7 @@ use signal_hook::iterator::Signals;
 use ucall::{Batch, Batching, Interface, Request, Server, Verb};
 
 use library::{Catalog, Failure, Home, Indexer, Library, find_photos, identify};
+use reader::Reader;
 use routes::Routes;
 use search::Search;
 
@@ -27,6 +31,7 @@ Usage: fridgedoor serve --model <file> [options] <folder>...
 
 Options:
   --model <file>        the UForm model that reads photos and phrases
+  --reader <address>    a server running a language model to read questions with, as http://127.0.0.1:8080
   --address <address>   where to listen, 127.0.0.1:8545 by default, or 0.0.0.0:8545 for the whole home
   --name <name>         a name browsers may reach the server by, beside its IP address; repeat for more
   --data <folder>       where previews and indexes are kept, ~/.fridgedoor by default
@@ -37,6 +42,7 @@ const BETWEEN_SCANS: Duration = Duration::from_secs(600);
 
 struct Settings {
     model: PathBuf,
+    reader: Option<String>,
     address: String,
     names: Vec<String>,
     data: PathBuf,
@@ -69,6 +75,7 @@ fn parse_settings(mut arguments: impl Iterator<Item = PathBuf>) -> Result<Settin
     let mut data = None;
     let mut settings = Settings {
         model: PathBuf::new(),
+        reader: None,
         address: "127.0.0.1:8545".into(),
         names: Vec::new(),
         data: PathBuf::new(),
@@ -80,6 +87,7 @@ fn parse_settings(mut arguments: impl Iterator<Item = PathBuf>) -> Result<Settin
         let mut text = || value()?.into_os_string().into_string().map_err(|_| USAGE);
         match argument.to_str() {
             Some("--model") => model = Some(value()?),
+            Some("--reader") => settings.reader = Some(text()?),
             Some("--address") => settings.address = text()?,
             Some("--name") => settings.names.push(text()?),
             Some("--data") => data = Some(value()?),
@@ -115,6 +123,7 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
         folders: settings.folders.clone(),
         library,
         search,
+        reader: settings.reader.clone().map(|address| Reader { address }),
         catalog: Catalog::default(),
         stopping,
     };
@@ -125,6 +134,12 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
     let timeline = |server: &Server<'_>, request: Request| routes.timeline(server, request);
     let find = |server: &Server<'_>, batch: Batch<'_>| routes.search(server, batch);
     let similar = |server: &Server<'_>, request: Request| routes.similar(server, request);
+    let photo = |server: &Server<'_>, request: Request| routes.photo(server, request);
+    let question = |server: &Server<'_>, batch: Batch<'_>| routes.question(server, batch);
+    let board = |server: &Server<'_>, request: Request| routes.board(server, request);
+    let pin = |server: &Server<'_>, request: Request| routes.pin(server, request);
+    let unpin = |server: &Server<'_>, request: Request| routes.unpin(server, request);
+    let surprise = |server: &Server<'_>, request: Request| routes.surprise(server, request);
     let grid = |server: &Server<'_>, request: Request| routes.preview(server, request, grids);
     let screen = |server: &Server<'_>, request: Request| routes.preview(server, request, screens);
     let original = |server: &Server<'_>, request: Request| routes.original(server, request);
@@ -149,6 +164,11 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
     server.get("/api/status", &status)?;
     server.get("/api/timeline", &timeline)?;
     server.get("/api/similar/{key}", &similar)?;
+    server.get("/api/photos/{key}", &photo)?;
+    server.get("/api/board", &board)?;
+    server.put("/api/board/{key}", &pin)?;
+    server.delete("/api/board/{key}", &unpin)?;
+    server.get("/api/board/surprise", &surprise)?;
     server.get("/media/{key}/grid", &grid)?;
     server.get("/media/{key}/screen", &screen)?;
     server.get("/media/{key}/original", &original)?;
@@ -158,6 +178,7 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
         max_latency: Duration::from_millis(2),
     };
     let searches = server.add_http_pooled_batch_endpoint("/api/search", Verb::Get, batching, &find)?;
+    let questions = server.add_http_pooled_batch_endpoint("/api/question", Verb::Get, batching, &question)?;
     ready(server.address(0).unwrap_or(&settings.address));
 
     let signal = signals.handle();
@@ -169,8 +190,11 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
             }
         });
         let searching = scope.spawn(move || server.take_pooled_batches(searches));
+        // On a thread of its own, as a model may take seconds.
+        let reading = scope.spawn(move || server.take_pooled_batches(questions));
         scope.spawn(|| {
             signals.forever().next();
+            home.stopping.store(true, Ordering::Relaxed);
             server.stop();
         });
         let served = server.take_calls(0);
@@ -180,6 +204,7 @@ fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -
         home.stopping.store(true, Ordering::Relaxed);
         indexing.thread().unpark();
         searching.join().expect("searching doesn't panic")?;
+        reading.join().expect("reading questions doesn't panic")?;
         served
     })?;
     Ok(())
@@ -229,7 +254,7 @@ fn list_duplicates(folders: &[PathBuf]) -> io::Result<()> {
 mod tests {
     use std::fs;
     use std::io::Read;
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
 
     use signal_hook::consts::SIGUSR1;
@@ -247,6 +272,86 @@ mod tests {
         }
     }
 
+    /// Sends one request, and answers the status and body of its reply.
+    fn ask(address: &str, verb: &str, path: &str, header: &str) -> (u16, Vec<u8>) {
+        let host = if header.starts_with("host:") {
+            String::new()
+        } else {
+            format!("host: {address}\r\n")
+        };
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "{verb} {path} HTTP/1.1\r\n{host}{header}\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        let body = reply.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+        let status = str::from_utf8(&reply[9..12]).unwrap().parse().unwrap();
+        (status, reply.split_off(body))
+    }
+
+    /// Pretends to run a language model that fails at the first question.
+    fn run_model() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let split = r#"{"looks":"boats","place":"Paris","within_km":20,"when":null}"#;
+            let answer = serde_json::json!({ "choices": [{ "message": { "content": split } }] });
+            for (body, stream) in ["loading".to_string(), answer.to_string()]
+                .iter()
+                .zip(listener.incoming())
+            {
+                let mut stream = stream.unwrap();
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"}") {
+                    let mut chunk = [0; 4096];
+                    let count = stream.read(&mut chunk).unwrap();
+                    asked.extend_from_slice(&chunk[..count]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        address
+    }
+
+    /// What a browser says of requests that other websites make.
+    const FOREIGN: [&str; 4] = [
+        "host: evil.example",
+        "sec-fetch-site: cross-site",
+        "origin: http://evil.example",
+        "origin: null",
+    ];
+
+    fn assert_only_own_pages_pin(address: &str, photo: &serde_json::Value) {
+        let pin = format!("/api/board/{}", photo["key"].as_str().unwrap());
+        let own = format!("origin: http://{address}\r\nsec-fetch-site: same-origin");
+        let unknown = format!("/api/board/{}", "0".repeat(32));
+        assert_eq!(ask(address, "PUT", &unknown, &own).0, 404);
+        for foreign in FOREIGN {
+            assert_eq!(ask(address, "PUT", &pin, foreign).0, 403, "{foreign}");
+        }
+        assert_eq!(ask(address, "GET", "/api/board", &own).1, b"[]");
+        let (status, board) = ask(address, "PUT", &pin, &own);
+        let board: serde_json::Value = serde_json::from_slice(&board).unwrap();
+        assert_eq!((status, &board[0]), (200, photo));
+        for foreign in FOREIGN {
+            assert_eq!(ask(address, "DELETE", &pin, foreign).0, 403, "{foreign}");
+        }
+        // All that forms and images can send without asking first.
+        for verb in ["GET", "POST", "HEAD"] {
+            assert_ne!(ask(address, verb, &pin, "accept: */*").0, 200, "{verb}");
+        }
+        assert_ne!(ask(address, "GET", "/api/board", &own).1, b"[]");
+        assert_eq!(ask(address, "DELETE", &pin, &own), (200, b"[]".to_vec()));
+    }
+
     #[test]
     fn browsers_get_photos_through_their_own_pages_only() {
         let scratch = Scratch::new();
@@ -257,6 +362,7 @@ mod tests {
         }
         let settings = Settings {
             model: scratch.write_model(),
+            reader: Some(run_model()),
             address: "127.0.0.1:0".into(),
             names: vec!["fridge.local".into()],
             data: scratch.join("data"),
@@ -275,26 +381,7 @@ mod tests {
                 .unwrap();
             });
             let address = address.recv().unwrap();
-            let get = |path: &str, header: &str| {
-                let host = if header.starts_with("host:") {
-                    String::new()
-                } else {
-                    format!("host: {address}\r\n")
-                };
-                let mut stream = TcpStream::connect(&address).unwrap();
-                write!(
-                    stream,
-                    "GET {path} HTTP/1.1\r\n{host}{header}\r\nconnection: close\r\n\r\n"
-                )
-                .unwrap();
-                let mut reply = Vec::new();
-                stream.read_to_end(&mut reply).unwrap();
-                let body = reply.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
-                (
-                    str::from_utf8(&reply[9..12]).unwrap().parse::<u16>().unwrap(),
-                    reply.split_off(body),
-                )
-            };
+            let get = |path: &str, header: &str| ask(&address, "GET", path, header);
             let photos = loop {
                 let (status, body) = get("/api/timeline", "accept: */*");
                 assert_eq!(status, 200);
@@ -310,6 +397,26 @@ mod tests {
             assert_eq!(found.as_array().unwrap().len(), 10);
             assert_eq!(get("/api/search?text=table&from=0&to=1", "accept: */*").1, b"[]");
             assert_eq!(get("/api/search?text=%FF", "accept: */*").0, 400);
+            assert_eq!(get("/api/search?place=Vermont,+United+States", "accept: */*").1, b"[]");
+            let (_, newest) = get("/api/search?from=0", "accept: */*");
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&newest).unwrap(), photos);
+            let (_, reading) = get(
+                "/api/question?text=Dogs+in+Vermont+last+winter&now=1798113600",
+                "accept: */*",
+            );
+            let reading: serde_json::Value = serde_json::from_slice(&reading).unwrap();
+            assert_eq!(
+                (&reading["text"], &reading["place"]),
+                (&"Dogs".into(), &"Vermont, United States".into())
+            );
+
+            let (_, reading) = get("/api/question?text=anything&now=1798113600", "accept: */*");
+            let reading: serde_json::Value = serde_json::from_slice(&reading).unwrap();
+            assert_eq!(
+                (&reading["text"], &reading["within"]),
+                (&"boats".into(), &20.0.into()),
+                "the model answers the second question"
+            );
 
             let key = photos[0]["key"].as_str().unwrap();
             let (status, similar) = get(&format!("/api/similar/{key}"), "accept: */*");
@@ -331,15 +438,17 @@ mod tests {
             assert_eq!(get("/%2e%2e/model.safetensors", "accept: */*").0, 404);
             assert_eq!(get("/../model.safetensors", "accept: */*").0, 404);
             assert_eq!(get("/api/status", "host: fridge.local:8545").0, 200);
-            for foreign in [
-                "host: evil.example",
-                "sec-fetch-site: cross-site",
-                "origin: http://evil.example",
-            ] {
+
+            assert_only_own_pages_pin(&address, &photos[0]);
+            for foreign in FOREIGN {
                 for path in [
                     "/api/status",
+                    "/api/board",
+                    "/api/board/surprise",
                     "/api/timeline",
                     "/api/search?text=table",
+                    "/api/question?text=table&now=0",
+                    "/api/photos/0",
                     "/media/0/original",
                 ] {
                     assert_eq!(get(path, foreign).0, 403, "{path} with {foreign}");

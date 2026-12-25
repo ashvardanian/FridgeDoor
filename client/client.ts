@@ -1,91 +1,144 @@
-import { followArrowKeys } from "./remote";
+import { nameMonths, showLibrary } from "./library";
+import { type Photo, ask, element, spell, stopIfAborted, tile } from "./photos";
+import { addressOf, answer } from "./question";
+import { followRemote } from "./remote";
 
-interface Photo {
-    key: string;
-    /** When it was taken by the camera's own clock, in seconds since 1970. */
+interface Details {
     captured: number;
+    city: string | null;
+    region: string | null;
+    country: string | null;
 }
 
-const element = <Kind extends HTMLElement>(id: string) => document.getElementById(id) as Kind;
-const search = element<HTMLInputElement>("search");
-const message = element<HTMLParagraphElement>("message");
+const library = element<HTMLElement>("library");
+const found = element<HTMLElement>("found");
 const photos = element<HTMLElement>("photos");
+const count = element<HTMLElement>("count");
+const message = element<HTMLElement>("message");
+const search = element<HTMLInputElement>("search");
+const place = element<HTMLElement>("place");
+const taken = element<HTMLElement>("taken");
+const thumbnail = element<HTMLImageElement>("thumbnail");
 const viewer = element<HTMLDialogElement>("viewer");
 const photo = element<HTMLImageElement>("photo");
-const similar = element<HTMLButtonElement>("similar");
 
-const timeline = "/api/timeline";
 let latest = new AbortController();
+/** The addresses visited here, so that going back never leaves the site. */
+const visited = [location.hash];
+/** Where each page was left, to return to the same photo. */
+const left = new Map<string, { scroll: number; link: string }>();
 
-/** Replaces the grid with the photos a route answers, or tells why it has none. */
-async function show(route: string, nothing: string) {
+async function open() {
     latest.abort();
+    for (const dialog of document.querySelectorAll("dialog")) dialog.close();
     const { signal } = (latest = new AbortController());
+    const address = new URLSearchParams(location.hash.slice(1));
+    const question = address.get("question");
+    const key = address.get("photo");
+    const page = question ? "question" : key ? "photo" : "library";
+    document.body.dataset.page = page;
+    library.hidden = page !== "library";
+    found.hidden = page === "library";
+    search.value = question ?? "";
+    element("title").textContent = question ? "Search" : "Image search";
+    message.textContent = "";
+    photos.replaceChildren();
+    count.textContent = "";
+    element("closest").replaceChildren();
+    element("chips").replaceChildren();
+    if (page !== "library") scrollTo(0, 0);
     try {
-        const response = await fetch(route, { signal });
-        if (!response.ok) throw new Error(`the server answered ${response.status}`);
-        const found: Photo[] = await response.json();
-        photos.replaceChildren(...found.map(tile));
-        if (route === timeline) awaitOlder(found, signal);
-        message.textContent = found.length ? "" : nothing;
+        if (question) {
+            await answer({ question, place: address.get("place"), dates: address.get("dates") }, show, signal);
+        } else if (key) {
+            await showSimilar(key, signal);
+        } else {
+            await showLibrary();
+        }
+        if (!signal.aborted) restore();
     } catch (error) {
-        if (signal.aborted) return;
-        photos.replaceChildren();
-        message.textContent = `Can't load photos: ${(error as Error).message}.`;
+        if (!signal.aborted) message.textContent = `Can't load photos: ${(error as Error).message}.`;
     }
 }
 
-/** Adds the next page of the timeline once the end of this one comes near. */
-function awaitOlder(page: Photo[], signal: AbortSignal) {
-    const oldest = page[page.length - 1];
-    if (!oldest) return;
-    const observer = new IntersectionObserver(async ([entry]) => {
-        if (!entry.isIntersecting) return;
-        observer.disconnect();
-        try {
-            const response = await fetch(`/api/timeline?before=${oldest.captured}.${oldest.key}`, { signal });
-            if (!response.ok) throw new Error(`the server answered ${response.status}`);
-            const older: Photo[] = await response.json();
-            photos.append(...older.map(tile));
-            awaitOlder(older, signal);
-        } catch (error) {
-            if (!signal.aborted) message.textContent = `Can't load older photos: ${(error as Error).message}.`;
-        }
-    }, { rootMargin: "100%" });
-    observer.observe(photos.lastElementChild!);
-    signal.addEventListener("abort", () => observer.disconnect());
+/** Replaces the photos found, keeping the focus among them. */
+function show(page: Photo[]) {
+    const focused = photos.contains(document.activeElement) && document.activeElement!.getAttribute("href");
+    photos.replaceChildren(...page.map(tile));
+    if (!focused) return;
+    const same = photos.querySelector<HTMLElement>(`[href="${focused}"]`);
+    (same ?? photos.querySelector("a") ?? search).focus({ preventScroll: true });
 }
 
-function tile({ key, captured }: Photo) {
-    const day = new Date(captured * 1000).toLocaleDateString(undefined, { dateStyle: "long", timeZone: "UTC" });
-    const button = document.createElement("button");
-    const image = document.createElement("img");
-    image.src = `/media/${key}/grid`;
-    image.alt = `Photo from ${day}`;
-    image.loading = "lazy";
-    button.append(image);
-    button.onclick = () => {
-        photo.src = `/media/${key}/screen`;
-        photo.alt = image.alt;
-        similar.onclick = () => {
-            search.value = "";
-            show(`/api/similar/${key}`, "No similar photos.");
-        };
-        viewer.showModal();
-    };
-    return button;
+async function showSimilar(key: string, signal: AbortSignal) {
+    thumbnail.src = `/media/${key}/grid`;
+    place.textContent = taken.textContent = "";
+    const describe = ask<Details>(`/api/photos/${encodeURIComponent(key)}`, signal).then((details) => {
+        if (signal.aborted) return;
+        const date = spell(details.captured, { day: "numeric", month: "short", year: "numeric" });
+        const time = spell(details.captured, { hour: "numeric", minute: "2-digit" });
+        const names = (details.city ?? details.region ?? details.country)?.split(", ");
+        place.textContent = names ? [...new Set([names[0], names[names.length - 1]])].join(", ") : date;
+        taken.textContent = names ? `${date}  ·  ${time}` : time;
+    });
+    const similar = await ask<Photo[]>(`/api/similar/${encodeURIComponent(key)}`, signal);
+    stopIfAborted(signal);
+    const others = similar.filter((photo) => photo.key !== key);
+    show(others);
+    count.textContent = others.length === 1 ? "1 match" : `${others.length} matches`;
+    await describe;
 }
 
-function find(phrase: string) {
-    if (!phrase) return show(timeline, "No photos yet.");
-    return show(`/api/search?text=${encodeURIComponent(phrase)}`, `No photos match “${phrase}”.`);
+/** Returns to the photo that was opened from this page. */
+function restore() {
+    const place = left.get(location.hash);
+    if (!place) return;
+    left.delete(location.hash);
+    const root = library.hidden ? found : library;
+    root.querySelector<HTMLElement>(`[href="${place.link}"]`)?.focus({ preventScroll: true });
+    scrollTo(0, place.scroll);
 }
 
-let typing = 0;
-search.oninput = () => {
-    clearTimeout(typing);
-    typing = window.setTimeout(() => find(search.value.trim()), 200);
+function goBack() {
+    if (visited.length > 1) history.back();
+    else if (location.hash) location.hash = "";
+}
+
+addEventListener("hashchange", () => {
+    if (visited[visited.length - 2] === location.hash) visited.pop();
+    else visited.push(location.hash);
+    open();
+});
+element("found").addEventListener("click", remember);
+library.addEventListener("click", remember);
+function remember(event: Event) {
+    const link = (event.target as Element).closest("a")?.getAttribute("href");
+    if (link) left.set(location.hash, { scroll: scrollY, link });
+}
+
+element("question").onsubmit = (event) => {
+    event.preventDefault();
+    const question = search.value.trim();
+    const address = question && addressOf({ question, place: null, dates: null });
+    if (address && address === location.hash) open();
+    else location.hash = address;
+    search.blur();
 };
-viewer.onclick = () => viewer.close();
-followArrowKeys(search, photos, viewer);
-find("");
+element("back").onclick = goBack;
+element("close").onclick = goBack;
+element("words").onclick = () => setTimeout(() => search.focus());
+element("enlarge").onclick = () => {
+    photo.src = thumbnail.src.replace(/grid$/, "screen");
+    photo.alt = `${place.textContent} ${taken.textContent}`;
+    viewer.showModal();
+};
+for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.addEventListener("click", ({ target }) => {
+        if (target === dialog || target === photo) dialog.close();
+    });
+}
+
+history.scrollRestoration = "manual";
+followRemote(goBack);
+nameMonths();
+open();

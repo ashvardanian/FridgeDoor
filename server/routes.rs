@@ -9,19 +9,29 @@ use std::sync::Mutex;
 
 use ucall::{Batch, Deferred, HTTPStatus, PathRange, PercentMode, Refused, ReplyPart, Request, Server};
 use ucall::{Status, decode_percent};
-use ustore::{Arena, BlobsVerbs, CollectionID, DocsVerbs, FieldAddress, Text};
+use ustore::{Arena, BlobsVerbs, CollectionID, DocsVerbs, FieldAddress, Json, Text};
 
 use crate::library::{Digits, Failure, Home, Key, parse_key};
-use crate::search::parse_embedding;
+use crate::places::PLACES;
+use crate::question::Question;
+use crate::search::{Limits, find_newest, parse_embedding};
 
 /// The position of the client's folder among the served ones, with the photo folders after it.
 const CLIENT: usize = 0;
+
+/// How many bytes of a question are read, as every word may name one of many places.
+const LONGEST_QUESTION: usize = 300;
+
+/// The times an asker's clock may show, far from overflowing.
+const CLOCKS: Range<i64> = 0..1 << 40;
 
 const JSON: &str = "content-type: application/json";
 /// A photo's address names its contents, so what it answers never changes.
 const FOREVER: &str = "cache-control: private, max-age=31536000, immutable";
 /// Other websites can't even embed what they aren't allowed to read.
 const OWN_PAGES_ONLY: &str = "cross-origin-resource-policy: same-origin";
+/// Nor can they lay the pages under their own to borrow a click.
+const NEVER_FRAMED: &str = "x-frame-options: DENY";
 
 /// What every address answers, over buffers kept between requests.
 pub struct Routes<'home> {
@@ -42,7 +52,9 @@ struct Buffers {
 struct Searches {
     embeddings: uform::Arena<'static>,
     matches: usearch::Arena<'static>,
-    requests: Vec<(Request, Range<i64>)>,
+    /// What a phrase is left to narrow, for every phrase below.
+    requests: Vec<(Request, Limits)>,
+    stored: Arena<'static>,
     phrases: Vec<u8>,
     offsets: Vec<usize>,
     page: Vec<(Key, i64)>,
@@ -62,6 +74,7 @@ impl<'home> Routes<'home> {
             embeddings: uform::Arena::new()?,
             matches: usearch::Arena::new()?,
             requests: Vec::new(),
+            stored: Arena::new()?,
             phrases: Vec::new(),
             offsets: Vec::new(),
             page: Vec::new(),
@@ -138,10 +151,123 @@ impl<'home> Routes<'home> {
                 return Ok(HTTPStatus::NOT_FOUND);
             };
             let embedding: Vec<f32> = parse_embedding(embedding).collect();
-            search.find(&embedding, &(i64::MIN..i64::MAX), catalog, page, matches)?;
+            search.find(&embedding, &Limits::default(), catalog, page, matches)?;
             write_photos(page, body)?;
             Ok(HTTPStatus::OK)
         });
+    }
+
+    /// Answers everything stored about a photo.
+    pub fn photo(&self, server: &Server<'_>, request: Request) {
+        self.answer(server, request, JSON, |request, buffers| {
+            let Some(key) = self.shown_photo(server, request) else {
+                return Ok(HTTPStatus::NOT_FOUND);
+            };
+            let library = &self.home.library;
+            let keys = [ustore::Key::from(key)];
+            let found = library
+                .database
+                .docs_read(library.photos, &keys, Json, &mut buffers.stored)?;
+            let Some(details) = found.get(0) else {
+                return Ok(HTTPStatus::NOT_FOUND);
+            };
+            buffers.body.extend_from_slice(details);
+            Ok(HTTPStatus::OK)
+        });
+    }
+
+    /// Splits questions into what to match by looks, and the places and dates to search within.
+    pub fn question(&self, server: &Server<'_>, batch: Batch<'_>) {
+        let (mut requests, mut texts) = (Vec::new(), Vec::new());
+        for request in batch {
+            if !self.is_addressed(server, &request) || !is_from_own_pages(server, &request) {
+                refuse(server, request);
+                continue;
+            }
+            let (Some(Some(text)), Some(Some(now))) = (
+                parse_text(server, &request, "text").map(|text| text.filter(|text| text.len() <= LONGEST_QUESTION)),
+                parse_second(server, &request, "now").map(|now| now.filter(|now| CLOCKS.contains(now))),
+            ) else {
+                finish(server.reply_error(request, HTTPStatus::BAD_REQUEST, "no question to read"));
+                continue;
+            };
+            requests.push((request, now));
+            texts.push(text);
+        }
+        if requests.is_empty() {
+            return;
+        }
+        let read = self
+            .home
+            .reader
+            .as_ref()
+            .map(|reader| reader.read(&texts, &self.home.stopping));
+        let said = read.transpose().unwrap_or_else(|error| {
+            eprintln!("Reading questions by rules, as the model can't be asked: {error}");
+            None
+        });
+        let mut said = said.unwrap_or_default().into_iter();
+        for ((request, now), text) in requests.into_iter().zip(&texts) {
+            let said = said.next().flatten();
+            let question = match &said {
+                Some(said) => Question::split(said, text, now),
+                None => Question::new(text, now),
+            };
+            self.answer(server, request, JSON, |_, buffers| {
+                let dates = question.dates.clone().unwrap_or(i64::MIN..i64::MAX);
+                let Home { library, catalog, .. } = self.home;
+                let taken = library.count_places(catalog, &dates, &mut buffers.stored)?;
+                serde_json::to_writer(&mut buffers.body, &question.read(&taken))?;
+                Ok(HTTPStatus::OK)
+            });
+        }
+    }
+
+    /// Lists the pinned photos in the order they were pinned.
+    pub fn board(&self, server: &Server<'_>, request: Request) {
+        self.answer(server, request, JSON, |_, buffers| self.write_board(buffers));
+    }
+
+    /// Pins a photo, and lists the board it is now on.
+    pub fn pin(&self, server: &Server<'_>, request: Request) {
+        self.answer(server, request, JSON, |request, buffers| {
+            let Some(key) = parse_photo(server, request) else {
+                return Ok(HTTPStatus::NOT_FOUND);
+            };
+            let Home { library, catalog, .. } = self.home;
+            match library.pin(catalog, key, &mut buffers.stored)? {
+                true => self.write_board(buffers),
+                false => Ok(HTTPStatus::NOT_FOUND),
+            }
+        });
+    }
+
+    /// Unpins a photo, and lists the board without it.
+    pub fn unpin(&self, server: &Server<'_>, request: Request) {
+        self.answer(server, request, JSON, |request, buffers| {
+            let Some(key) = parse_photo(server, request) else {
+                return Ok(HTTPStatus::NOT_FOUND);
+            };
+            self.home.library.unpin(key)?;
+            self.write_board(buffers)
+        });
+    }
+
+    /// Lists random photos, for a screen nobody is using.
+    pub fn surprise(&self, server: &Server<'_>, request: Request) {
+        self.answer(server, request, JSON, |_, buffers| {
+            let Buffers { stored, page, body, .. } = buffers;
+            self.home.library.read_surprise(&self.home.catalog, page, stored)?;
+            write_photos(page, body)?;
+            Ok(HTTPStatus::OK)
+        });
+    }
+
+    fn write_board(&self, buffers: &mut Buffers) -> Result<HTTPStatus, Failure> {
+        let Buffers { stored, page, body, .. } = buffers;
+        self.home.library.read_board(&self.home.catalog, page, stored)?;
+        write_photos(page, body)?;
+        Ok(HTTPStatus::OK)
     }
 
     /// Sends a stored preview.
@@ -205,13 +331,32 @@ impl<'home> Routes<'home> {
                 refuse(server, request);
                 continue;
             }
-            let Some((phrase, dates)) = parse_search(server, &request) else {
-                finish(server.reply_error(request, HTTPStatus::BAD_REQUEST, "no phrase to search for"));
+            let Some((phrase, dates, area)) = parse_search(server, &request) else {
+                finish(server.reply_error(request, HTTPStatus::BAD_REQUEST, "nothing to search for"));
                 continue;
             };
+            let library = &self.home.library;
+            let taken_in = |area: Area| match area {
+                Area::Named(place) => library.find_taken_at(&place, &mut searches.stored).map(<[_]>::to_vec),
+                Area::Around(position, kilometers) => {
+                    Ok(library.find_taken_near(position, kilometers, &mut searches.stored)?)
+                }
+            };
+            let limits = match area.map(taken_in).transpose() {
+                Ok(photos) => Limits { dates, photos },
+                Err(error) => {
+                    fail(server, request, &error);
+                    continue;
+                }
+            };
+            if phrase.is_empty() {
+                find_newest(&limits, &self.home.catalog, &mut searches.page);
+                reply_photos(server, request, &searches.page, &mut searches.body);
+                continue;
+            }
             searches.phrases.extend_from_slice(phrase.as_bytes());
             searches.offsets.push(searches.phrases.len());
-            searches.requests.push((request, dates));
+            searches.requests.push((request, limits));
         }
         if searches.requests.is_empty() {
             return;
@@ -227,18 +372,11 @@ impl<'home> Routes<'home> {
                     .for_each(|(request, _)| fail(server, request, &error));
             }
         };
-        for ((request, dates), embedding) in searches.requests.drain(..).zip(embeddings) {
-            let (page, body) = (&mut searches.page, &mut searches.body);
-            body.clear();
-            let found = search.find(embedding, &dates, &self.home.catalog, page, &mut searches.matches);
-            match found
-                .map_err(Failure::from)
-                .and_then(|()| Ok(write_photos(page, body)?))
-            {
-                Ok(()) => {
-                    finish(server.reply_content(request, HTTPStatus::OK, &[JSON.into(), OWN_PAGES_ONLY.into()], body))
-                }
-                Err(error) => fail(server, request, &error),
+        for ((request, limits), embedding) in searches.requests.drain(..).zip(embeddings) {
+            let page = &mut searches.page;
+            match search.find(embedding, &limits, &self.home.catalog, page, &mut searches.matches) {
+                Ok(()) => reply_photos(server, request, page, &mut searches.body),
+                Err(error) => fail(server, request, &error.into()),
             }
         }
     }
@@ -281,7 +419,12 @@ impl<'home> Routes<'home> {
             offset: 0,
             length: 0,
         };
-        let headers = [content_type(path).into(), caching.into(), OWN_PAGES_ONLY.into()];
+        let headers = [
+            content_type(path).into(),
+            caching.into(),
+            OWN_PAGES_ONLY.into(),
+            NEVER_FRAMED.into(),
+        ];
         let mut sent = Box::pin(Deferred::new());
         let parts = [ReplyPart::path(file)];
         let replied = server.reply_vectored(request, HTTPStatus::OK, &headers, &parts, sent.as_mut());
@@ -295,7 +438,7 @@ impl<'home> Routes<'home> {
     }
 
     fn shown_photo(&self, server: &Server<'_>, request: &Request) -> Option<Key> {
-        let key = parse_key(server.request_path_parameter(request, "key").ok()?)?;
+        let key = parse_photo(server, request)?;
         self.home
             .catalog
             .photos
@@ -332,15 +475,67 @@ fn is_from_own_pages(server: &Server<'_>, request: &Request) -> bool {
     is_own_origin && header("sec-fetch-site").is_none_or(|site| site == b"same-origin" || site == b"none")
 }
 
-fn parse_search(server: &Server<'_>, request: &Request) -> Option<(String, Range<i64>)> {
-    let phrase = server.request_query_parameter(request, "text").ok()?;
-    let phrase = String::from_utf8(decode_percent(phrase, PercentMode::Query).ok()?).ok()?;
-    let second = |name, unbounded| match server.request_query_parameter(request, name) {
-        Ok(second) => str::from_utf8(second).ok()?.parse().ok(),
-        Err(_) => Some(unbounded),
+fn parse_photo(server: &Server<'_>, request: &Request) -> Option<Key> {
+    parse_key(server.request_path_parameter(request, "key").ok()?)
+}
+
+/// Where the photos to find were taken.
+enum Area {
+    /// The full name of a town, region or country.
+    Named(String),
+    /// A latitude and longitude, and how many kilometers around it.
+    Around((f64, f64), f64),
+}
+
+/// Reads the phrase, dates and area of a search, unless one is misspelled or all are missing.
+fn parse_search(server: &Server<'_>, request: &Request) -> Option<(String, Range<i64>, Option<Area>)> {
+    let phrase = parse_text(server, request, "text")?.unwrap_or_default();
+    let area = match (
+        parse_text(server, request, "place")?,
+        parse_text(server, request, "within")?,
+    ) {
+        (Some(place), None) => Some(Area::Named(place)),
+        (Some(place), Some(within)) => {
+            let kilometers = within
+                .parse()
+                .ok()
+                .filter(|kilometers: &f64| kilometers.is_finite() && *kilometers > 0.0)?;
+            Some(Area::Around(PLACES.position(&place)?, kilometers))
+        }
+        (None, None) => None,
+        (None, Some(_)) => return None,
     };
-    let dates = second("from", i64::MIN)?..second("to", i64::MAX)?;
-    (!phrase.is_empty()).then_some((phrase, dates))
+    let (from, to) = (
+        parse_second(server, request, "from")?,
+        parse_second(server, request, "to")?,
+    );
+    let is_empty = phrase.is_empty() && area.is_none() && from.is_none() && to.is_none();
+    (!is_empty).then_some((phrase, from.unwrap_or(i64::MIN)..to.unwrap_or(i64::MAX), area))
+}
+
+/// Reads a text parameter, telling a missing one from a misspelled one.
+fn parse_text(server: &Server<'_>, request: &Request, name: &str) -> Option<Option<String>> {
+    let Ok(text) = server.request_query_parameter(request, name) else {
+        return Some(None);
+    };
+    let text = decode_percent(text, PercentMode::Query).ok()?;
+    Some(Some(String::from_utf8(text).ok()?))
+}
+
+/// Reads a time in seconds since 1970, telling a missing one from a misspelled one.
+fn parse_second(server: &Server<'_>, request: &Request, name: &str) -> Option<Option<i64>> {
+    match server.request_query_parameter(request, name) {
+        Ok(second) => Some(Some(str::from_utf8(second).ok()?.parse().ok()?)),
+        Err(_) => Some(None),
+    }
+}
+
+fn reply_photos(server: &Server<'_>, request: Request, photos: &[(Key, i64)], body: &mut Vec<u8>) {
+    body.clear();
+    match write_photos(photos, body) {
+        Ok(()) => finish(server.reply_content(request, HTTPStatus::OK, &[JSON.into(), OWN_PAGES_ONLY.into()], body)),
+        Err(error) => fail(server, request, &error.into()),
+    }
 }
 
 /// Reads a place in the timeline, spelled like `1719843600.` and a photo's key.
@@ -370,6 +565,7 @@ fn content_type(path: &str) -> &'static str {
         Some("jpg" | "jpeg") => "content-type: image/jpeg",
         Some("png") => "content-type: image/png",
         Some("webp") => "content-type: image/webp",
+        Some("woff2") => "content-type: font/woff2",
         _ => "content-type: application/octet-stream",
     }
 }

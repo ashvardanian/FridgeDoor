@@ -3,7 +3,7 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "build": "tsc && esbuild client.ts --bundle --minify --target=es2020 --outfile=dist/client.js && cp index.html style.css icon.png dist/"
+        "build": "tsc && esbuild client.ts --bundle --minify --target=es2020 --outfile=dist/client.js && cp index.html style.css icon.png fridge.webp fridge-phone.webp poppins.woff2 poppins-license.txt dist/"
     },
     "devDependencies": {
         "esbuild": "0.28.2",

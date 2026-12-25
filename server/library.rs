@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -18,10 +19,14 @@ use serde::Serialize;
 use stringzilla as sz;
 use uform::{EncodeVerbs, Outputs};
 use ustore::{
-    Arena, BlobsVerbs, CollectionID, Column, Database, DocsVerbs, DocumentEntry, Durability, Entry, Json, KeyRange,
-    Matching, Modality, Modification, RocksDBOptions, ScanDirection, Status, StringsVerbs, Text, Transaction,
+    Arena, BlobsVerbs, CollectionID, Column, Database, DocsCursorConfig, DocsScanConfig, DocsVerbs, DocumentEntry,
+    Durability, Entry, Json, KeyRange, Matching, Modality, Modification, RocksDBOptions, ScanDirection, Status,
+    StringsVerbs, Text, Transaction, Watch,
 };
 
+use crate::places::{PLACES, Place, kilometers_between};
+use crate::question::Taken;
+use crate::reader::Reader;
 use crate::search::Search;
 
 /// The first half of a photo's SHA-256, the same wherever the file moves.
@@ -40,6 +45,15 @@ const FILES_PER_LOOKUP: usize = 256;
 
 /// How many photos one page of the timeline holds.
 const PHOTOS_PER_PAGE: usize = 200;
+
+/// How many photos' places are read at a time.
+const PLACES_AT_ONCE: usize = 4096;
+
+/// How many random photos an idle screen gets at a time.
+const PHOTOS_PER_SURPRISE: usize = 64;
+
+/// A key no photo has, under which the board keeps the position it gave last.
+const LATEST_PIN: Key = [0; 16];
 
 /// The longest sides of the two previews, in pixels.
 const GRID_SIDE: u32 = 320;
@@ -186,8 +200,9 @@ pub struct Library {
     pub grids: CollectionID,
     pub screens: CollectionID,
     pub files: CollectionID,
-    photos: CollectionID,
+    pub photos: CollectionID,
     timeline: CollectionID,
+    pins: CollectionID,
 }
 
 impl Library {
@@ -201,6 +216,7 @@ impl Library {
             files: find_or_create(&database, "files", Modality::Docs)?,
             photos: find_or_create(&database, "photos", Modality::Docs)?,
             timeline: find_or_create(&database, "timeline", Modality::Blobs)?,
+            pins: find_or_create(&database, "pins", Modality::Blobs)?,
             database,
         })
     }
@@ -242,6 +258,191 @@ impl Library {
             }
         }
     }
+
+    /// Lists the photos taken at a place, named in full, in the order of their keys.
+    pub fn find_taken_at<'arena>(
+        &self,
+        place: &str,
+        arena: &'arena mut Arena<'_>,
+    ) -> Result<&'arena [ustore::Key], Failure> {
+        // JSONPath quotes text the way JSON does.
+        let name = serde_json::to_string(place)?;
+        let filter = format!("?@.city == {name} || @.region == {name} || @.country == {name}");
+        let matching = Matching {
+            filter: Some(&filter),
+            ..Matching::default()
+        };
+        let config = DocsScanConfig {
+            matching,
+            ..DocsScanConfig::from(usize::MAX)
+        };
+        Ok(self
+            .database
+            .docs_scan(self.photos, KeyRange::default(), config, arena)?)
+    }
+
+    /// Lists the photos taken at most some kilometers from a position, in the order of their keys.
+    pub fn find_taken_near(
+        &self,
+        position: (f64, f64),
+        kilometers: f64,
+        arena: &mut Arena<'_>,
+    ) -> ustore::Result<Vec<ustore::Key>> {
+        /// Slightly less than there are, to never leave a photo out.
+        const KILOMETERS_PER_DEGREE: f64 = 111.0;
+        let degrees = kilometers / KILOMETERS_PER_DEGREE;
+        let (south, north) = (position.0 - degrees, position.0 + degrees);
+        let filter = format!("?@.latitude >= {south:.6} && @.latitude <= {north:.6}");
+        let matching = Matching {
+            filter: Some(&filter),
+            ..Matching::default()
+        };
+        let columns = ["latitude", "longitude"].map(Column::new::<f64>).into();
+        let config = DocsCursorConfig { matching, columns };
+        let head = self.database.head();
+        let mut cursor = head.docs_cursor(self.photos, KeyRange::default(), config)?;
+        let mut near = Vec::new();
+        loop {
+            let batches = cursor.next(PLACES_AT_ONCE, arena)?;
+            if batches.is_empty() {
+                return Ok(near);
+            }
+            for (keys, positions) in batches.iter() {
+                let positions = positions.scalars(0)?.iter().zip(positions.scalars(1)?);
+                let is_near = |taken: (&f64, &f64)| kilometers_between(position, (*taken.0, *taken.1)) <= kilometers;
+                let found = keys.iter().zip(positions).filter(|(_, taken)| is_near(*taken));
+                near.extend(found.map(|(key, _)| *key));
+            }
+        }
+    }
+
+    /// Counts the photos of the catalog at every city, region and country, ever and within `dates`.
+    pub fn count_places(
+        &self,
+        catalog: &Catalog,
+        dates: &Range<i64>,
+        arena: &mut Arena<'_>,
+    ) -> ustore::Result<HashMap<String, Taken>> {
+        let matching = Matching {
+            filter: Some("?@.country != null"),
+            ..Matching::default()
+        };
+        let columns = ["city", "region", "country"].map(Column::new::<Text>).into();
+        let config = DocsCursorConfig { matching, columns };
+        let head = self.database.head();
+        let mut cursor = head.docs_cursor(self.photos, KeyRange::default(), config)?;
+        let mut taken = HashMap::<String, Taken>::new();
+        loop {
+            let batches = cursor.next(PLACES_AT_ONCE, arena)?;
+            if batches.is_empty() {
+                return Ok(taken);
+            }
+            let shown = catalog.photos.read().unwrap();
+            for (keys, places) in batches.iter() {
+                for column in 0..places.columns() {
+                    for (key, name) in keys.iter().zip(places.strings(column)?.iter()) {
+                        let name = name.and_then(|name| str::from_utf8(name).ok());
+                        let (Some(photo), Some(name)) = (shown.get(&key.0.0), name) else {
+                            continue;
+                        };
+                        if !taken.contains_key(name) {
+                            taken.insert(name.to_string(), Taken::default());
+                        }
+                        let count = taken.get_mut(name).expect("a name counted before");
+                        count.ever += 1;
+                        count.within += usize::from(dates.contains(&photo.captured));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pins a photo after all others, or answers `false` for one that isn't shown.
+    pub fn pin(&self, catalog: &Catalog, photo: Key, arena: &mut Arena<'_>) -> ustore::Result<bool> {
+        let mut transaction = self.database.transaction()?;
+        loop {
+            // Held until the commit, so no scan can hide the photo in between.
+            let shown = catalog.photos.read().unwrap();
+            if !shown.contains_key(&photo) {
+                return Ok(false);
+            }
+            let keys = [photo.into(), LATEST_PIN.into()];
+            let found = transaction.view(Watch::Keys).read(self.pins, &keys, arena)?;
+            if found.get(0).is_some() {
+                return Ok(true);
+            }
+            let position = (found.get(1).map_or(0, parse_pin) + 1).to_be_bytes();
+            let entries = keys.map(|key| Entry::new(key, &position));
+            transaction.write(self.pins, &entries, Durability::Buffered)?;
+            match transaction.commit(Durability::Flushed) {
+                Err(error) if matches!(error.status, Status::WriteConflict | Status::ReadConflict) => {
+                    transaction.reset()?
+                }
+                committed => return committed.map(|_| true),
+            }
+        }
+    }
+
+    pub fn unpin(&self, photo: Key) -> ustore::Result<()> {
+        self.database
+            .head()
+            .remove(self.pins, &[photo.into()], Durability::Flushed)?;
+        Ok(())
+    }
+
+    /// Fills `page` with the pinned photos of the catalog, in the order they were pinned.
+    pub fn read_board(
+        &self,
+        catalog: &Catalog,
+        page: &mut Vec<(Key, i64)>,
+        arena: &mut Arena<'_>,
+    ) -> ustore::Result<()> {
+        page.clear();
+        let mut cursor = self
+            .database
+            .head()
+            .cursor(self.pins, KeyRange::default(), Matching::default())?;
+        let shown = catalog.photos.read().unwrap();
+        loop {
+            let pins = cursor.next_pairs(PHOTOS_PER_PAGE, arena)?;
+            if pins.keys().is_empty() {
+                break;
+            }
+            for (index, key) in pins.keys().iter().enumerate() {
+                if shown.contains_key(&key.0.0) {
+                    page.push((key.0.0, pins.get(index).map_or(0, parse_pin)));
+                }
+            }
+        }
+        page.sort_unstable_by_key(|(_, position)| *position);
+        for (key, captured) in page {
+            *captured = shown[key].captured;
+        }
+        Ok(())
+    }
+
+    /// Fills `page` with random photos of the catalog.
+    pub fn read_surprise(
+        &self,
+        catalog: &Catalog,
+        page: &mut Vec<(Key, i64)>,
+        arena: &mut Arena<'_>,
+    ) -> ustore::Result<()> {
+        page.clear();
+        let drawn = self.database.docs_sample(self.photos, PHOTOS_PER_SURPRISE, arena)?;
+        let shown = catalog.photos.read().unwrap();
+        page.extend(
+            drawn
+                .iter()
+                .filter_map(|key| Some((key.0.0, shown.get(&key.0.0)?.captured))),
+        );
+        Ok(())
+    }
+}
+
+/// Reads the position of a pin the way the store keeps it.
+fn parse_pin(stored: &[u8]) -> i64 {
+    stored.try_into().map_or(0, i64::from_be_bytes)
 }
 
 pub fn find_or_create(database: &Database, name: &str, modality: Modality) -> ustore::Result<CollectionID> {
@@ -311,6 +512,8 @@ struct Details {
     longitude: Option<f64>,
     /// Where the camera pointed, in degrees clockwise from north.
     heading: Option<f64>,
+    #[serde(flatten)]
+    place: Place,
 }
 
 struct Photo {
@@ -325,6 +528,8 @@ pub struct Home {
     pub folders: Vec<PathBuf>,
     pub library: Library,
     pub search: Search,
+    /// What splits questions, or nothing to do so by fixed rules.
+    pub reader: Option<Reader>,
     pub catalog: Catalog,
     pub stopping: AtomicBool,
 }
@@ -344,6 +549,8 @@ impl<'home> Indexer<'home> {
         let topology = fu::Topology::new()?;
         let mut decoders = fu::ThreadPool::spawn(&topology, FILES_AT_ONCE.min(topology.logical_cores_count()?))?;
         decoders.sleep(POOL_NAP_MICROSECONDS);
+        // Its threads spin from the start, and a scan may find nothing to encode.
+        executor.drain(uform::Mood::Parked)?;
         let encoded = uform::Arena::new_in(executor)?;
         Ok(Indexer {
             home,
@@ -614,6 +821,9 @@ fn decode(file: &Changed<'_>) -> Result<Photo, ImageError> {
     let pixels = DynamicImage::ImageRgb8(pixels.into_rgb8());
     let screen = encode(&pixels, profile.clone())?;
     let grid = encode(&shrink(pixels.clone(), GRID_SIDE), profile)?;
+    let position = |angle, reference, negative| degrees(exif.as_ref()?, angle, reference, negative);
+    let latitude = position(Tag::GPSLatitude, Tag::GPSLatitudeRef, b"S");
+    let longitude = position(Tag::GPSLongitude, Tag::GPSLongitudeRef, b"W");
     let details = Details {
         captured: exif
             .as_ref()
@@ -621,15 +831,13 @@ fn decode(file: &Changed<'_>) -> Result<Photo, ImageError> {
             .unwrap_or((file.modified / 1_000_000_000) as i64),
         width: pixels.width(),
         height: pixels.height(),
-        latitude: exif
-            .as_ref()
-            .and_then(|exif| degrees(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef, b"S")),
-        longitude: exif
-            .as_ref()
-            .and_then(|exif| degrees(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef, b"W")),
-        heading: exif
-            .as_ref()
-            .and_then(|exif| degrees(exif, Tag::GPSImgDirection, Tag::GPSImgDirectionRef, b"")),
+        latitude,
+        longitude,
+        heading: position(Tag::GPSImgDirection, Tag::GPSImgDirectionRef, b""),
+        place: latitude
+            .zip(longitude)
+            .map(|(latitude, longitude)| PLACES.around(latitude, longitude))
+            .unwrap_or_default(),
     };
     Ok(Photo {
         details,
@@ -666,15 +874,17 @@ fn captured(exif: &Exif) -> Option<i64> {
     if !(1..=12).contains(&taken.month) || !(1..=31).contains(&taken.day) {
         return None;
     }
+    let month = month_start(i64::from(taken.year) * 12 + i64::from(taken.month) - 1);
+    let hours = (i64::from(taken.day) - 1) * 24 + i64::from(taken.hour);
+    Some(month + hours * 3600 + i64::from(taken.minute) * 60 + i64::from(taken.second))
+}
+
+/// The first second of a month counted since year zero, in seconds since 1970.
+pub fn month_start(month: i64) -> i64 {
     // Years start in March here, so the leap day comes last.
-    let months = i64::from(taken.year) * 12 + i64::from(taken.month) - 3;
-    let (year, month) = (months.div_euclid(12), months.rem_euclid(12));
-    let days = 365 * year + year.div_euclid(4) - year.div_euclid(100)
-        + year.div_euclid(400)
-        + (153 * month + 2) / 5
-        + i64::from(taken.day)
-        - 719_469;
-    Some(days * 86_400 + i64::from(taken.hour) * 3600 + i64::from(taken.minute) * 60 + i64::from(taken.second))
+    let (year, month) = ((month - 2).div_euclid(12), (month - 2).rem_euclid(12));
+    let days = 365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400) + (153 * month + 2) / 5;
+    (days - 719_468) * 86_400
 }
 
 /// Reads an angle of up to degrees, minutes and seconds, negated when its reference is `negative`.
@@ -701,7 +911,7 @@ fn degrees(exif: &Exif, angle: Tag, reference: Tag, negative: &[u8]) -> Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::parse_embedding;
+    use crate::search::{Limits, parse_embedding};
     use crate::testing::{Scratch, write_photo};
 
     #[test]
@@ -742,6 +952,7 @@ mod tests {
             folders,
             library,
             search,
+            reader: None,
             catalog: Catalog::default(),
             stopping: AtomicBool::new(false),
         }
@@ -753,6 +964,14 @@ mod tests {
             .read_timeline(&home.catalog, before, &mut page, &mut Arena::new().unwrap())
             .unwrap();
         page
+    }
+
+    fn board(home: &Home) -> Vec<Key> {
+        let mut page = Vec::new();
+        home.library
+            .read_board(&home.catalog, &mut page, &mut Arena::new().unwrap())
+            .unwrap();
+        page.into_iter().map(|(key, _)| key).collect()
     }
 
     /// Searches with the embedding the store keeps of a photo.
@@ -767,7 +986,7 @@ mod tests {
         let mut page = Vec::new();
         let mut arena = usearch::Arena::new().unwrap();
         home.search
-            .find(&embedding, &(i64::MIN..i64::MAX), &home.catalog, &mut page, &mut arena)
+            .find(&embedding, &Limits::default(), &home.catalog, &mut page, &mut arena)
             .unwrap();
         page.into_iter().map(|(key, _)| key).collect()
     }
@@ -798,6 +1017,13 @@ mod tests {
             (&(-34.6).into(), &(-58.4).into())
         );
         assert_eq!(details["heading"], 270.0);
+        assert_eq!(details["country"], "Argentina");
+        let taken = home.library.count_places(&home.catalog, &(0..1), &mut arena).unwrap()["Argentina"];
+        assert_eq!((taken.ever, taken.within), (1, 0));
+        for (place, count) in [("Argentina", 1), ("Uruguay", 0), ("\" || @.width > 0 || \"", 0)] {
+            let found = home.library.find_taken_at(place, &mut arena).unwrap();
+            assert_eq!(found.len(), count, "{place}");
+        }
         let grid = database.read(home.library.grids, &[key.into()], &mut arena).unwrap();
         let grid = image::load_from_memory(grid.get(0).unwrap()).unwrap();
         assert_eq!((grid.width(), grid.height()), (240, 320));
@@ -839,6 +1065,38 @@ mod tests {
         indexer.scan().unwrap();
         assert_eq!(closest(&home, key)[0], key);
 
+        let mut arena = Arena::new().unwrap();
+        let [other, another] = [photo("09.jpg"), photo("01.jpg")].map(|path| identify(&[path])[0].0);
+        for pinned in [other, key, another, other] {
+            assert!(home.library.pin(&home.catalog, pinned, &mut arena).unwrap());
+        }
+        assert_eq!(
+            board(&home),
+            [other, key, another],
+            "in the order they were first pinned"
+        );
+        fs::rename(photo("copy.jpg"), photo("moved.jpg")).unwrap();
+        indexer.scan().unwrap();
+        assert_eq!(board(&home), [other, key, another], "moving a file keeps its pin");
+        fs::rename(photo("moved.jpg"), scratch.join("elsewhere.jpg")).unwrap();
+        indexer.scan().unwrap();
+        assert_eq!(board(&home), [other, another]);
+        assert!(!home.library.pin(&home.catalog, key, &mut arena).unwrap());
+        let mut drawn = Vec::new();
+        home.library
+            .read_surprise(&home.catalog, &mut drawn, &mut arena)
+            .unwrap();
+        assert_eq!(drawn.len(), 19, "a deleted photo surprises nobody");
+        fs::rename(scratch.join("elsewhere.jpg"), photo("copy.jpg")).unwrap();
+        indexer.scan().unwrap();
+        assert_eq!(
+            board(&home),
+            [other, key, another],
+            "restoring a file brings its pin back"
+        );
+        home.library.unpin(other).unwrap();
+        assert_eq!(board(&home), [key, another]);
+
         let everything = timeline(&home, None);
         let (captured, middle) = (everything[9].1, everything[9].0);
         assert_eq!(timeline(&home, Some((captured, middle))), everything[10..]);
@@ -876,6 +1134,44 @@ mod tests {
     }
 
     #[test]
+    fn photos_pinned_at_once_get_positions_of_their_own() {
+        let scratch = Scratch::new();
+        scratch.write_model();
+        let home = open(&scratch);
+        let photo = |number: u8| [number; 16];
+        for number in 1..=40 {
+            let shown = Shown {
+                captured: 0,
+                file: photo(number),
+                scan: 0,
+            };
+            home.catalog.show(photo(number), shown);
+        }
+        std::thread::scope(|scope| {
+            for first in 1..=4 {
+                let home = &home;
+                scope.spawn(move || {
+                    let mut arena = Arena::new().unwrap();
+                    for number in (first..=40).step_by(4) {
+                        assert!(home.library.pin(&home.catalog, photo(number), &mut arena).unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(board(&home).len(), 40);
+        let mut arena = Arena::new().unwrap();
+        let database = &home.library.database;
+        let latest = database
+            .read(home.library.pins, &[LATEST_PIN.into()], &mut arena)
+            .unwrap();
+        assert_eq!(
+            latest.get(0).map(parse_pin),
+            Some(40),
+            "a lost conflict would reuse a position"
+        );
+    }
+
+    #[test]
     fn searches_fill_a_whole_page() {
         let scratch = Scratch::new();
         scratch.write_model();
@@ -898,7 +1194,7 @@ mod tests {
         let mut arena = usearch::Arena::new().unwrap();
         let query = &embeddings[..home.search.dimensions];
         home.search
-            .find(query, &(0..1), &home.catalog, &mut page, &mut arena)
+            .find(query, &Limits::default(), &home.catalog, &mut page, &mut arena)
             .unwrap();
         assert_eq!(page.len(), 100);
     }

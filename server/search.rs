@@ -7,16 +7,45 @@ use std::path::{Path, PathBuf};
 
 use stringzilla as sz;
 use uform::{EncodeVerbs, Model, ModelVerbs, Outputs};
-use usearch::{DenseIndex, DenseMetric, DenseOptions, DenseSearchConfig, DenseVerbs, Predicate, Scalar, rows};
+use usearch::{
+    DenseIndex, DenseMetric, DenseOptions, DenseSearchConfig, DenseVerbs, Predicate, Scalar, Traversal, rows,
+};
 use ustore::{Arena, CollectionID, CommitStamp, Database, KeyRange, Matching, Modality, Status};
 
-use crate::library::{Catalog, Digits, Failure, Key, find_or_create};
+use crate::library::{Catalog, Digits, Failure, Key, Shown, find_or_create};
 
 /// How many photos one search answers with.
 const PHOTOS_PER_SEARCH: usize = 100;
 
 /// How many stored embeddings are indexed at once while catching up.
 const EMBEDDINGS_AT_ONCE: usize = 1024;
+
+/// When and where the photos to find were taken.
+pub struct Limits {
+    pub dates: Range<i64>,
+    /// The photos of a place in the order of their keys, or nothing for any place.
+    pub photos: Option<Vec<ustore::Key>>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            dates: i64::MIN..i64::MAX,
+            photos: None,
+        }
+    }
+}
+
+impl Limits {
+    fn admit(&self, key: Key, photo: &Shown) -> bool {
+        let is_there = |photos: &Vec<_>| photos.binary_search(&key.into()).is_ok();
+        self.dates.contains(&photo.captured) && self.photos.as_ref().is_none_or(is_there)
+    }
+
+    fn are_set(&self) -> bool {
+        self.photos.is_some() || self.dates != (i64::MIN..i64::MAX)
+    }
+}
 
 /// A model, the embeddings it made of the photos, and the index over them.
 pub struct Search {
@@ -152,28 +181,44 @@ impl Search {
         Ok(embeddings.values()?.chunks_exact(self.dimensions))
     }
 
-    /// Fills `page` with the photos of the catalog closest to an embedding, among those taken within `dates`.
+    /// Fills `page` with the photos of the catalog closest to an embedding, among those within `limits`.
     pub fn find(
         &self,
         embedding: &[f32],
-        dates: &Range<i64>,
+        limits: &Limits,
         catalog: &Catalog,
         page: &mut Vec<(Key, i64)>,
         arena: &mut usearch::Arena<'_>,
     ) -> usearch::Result<()> {
         page.clear();
         let shown = catalog.photos.read().unwrap();
-        let admits = |key: usearch::Key| shown.get(&key.0).is_some_and(|photo| dates.contains(&photo.captured));
+        let admits = |key: usearch::Key| shown.get(&key.0).is_some_and(|photo| limits.admit(key.0, photo));
         let config = DenseSearchConfig {
             predicate: Some(Predicate::each(&admits)),
             // By default the walk is narrower than a page and returns only as many matches.
             expansion_factor: 2 * PHOTOS_PER_SEARCH,
+            // A walk could end before it reaches the few photos within limits.
+            traversal: if limits.are_set() {
+                Traversal::Scan
+            } else {
+                Traversal::Walk
+            },
             ..DenseSearchConfig::from(PHOTOS_PER_SEARCH)
         };
         let matches = self.index.search(&rows(embedding, self.dimensions)?, config, arena)?;
         page.extend(matches.query(0)?.keys.iter().map(|key| (key.0, shown[&key.0].captured)));
         Ok(())
     }
+}
+
+/// Fills `page` with the newest photos of the catalog within `limits`.
+pub fn find_newest(limits: &Limits, catalog: &Catalog, page: &mut Vec<(Key, i64)>) {
+    page.clear();
+    let shown = catalog.photos.read().unwrap();
+    let within = shown.iter().filter(|(key, photo)| limits.admit(**key, photo));
+    page.extend(within.map(|(key, photo)| (*key, photo.captured)));
+    page.sort_unstable_by_key(|(key, captured)| std::cmp::Reverse((*captured, *key)));
+    page.truncate(PHOTOS_PER_SEARCH);
 }
 
 /// Reads an embedding the way the store keeps it.
