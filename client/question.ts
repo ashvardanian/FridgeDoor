@@ -6,264 +6,248 @@
  *  place and dates.
  *
  *  A language model reads the question on the server, which takes a second or more, so photos
- *  matched by looks alone come first. What was understood is shown as chips, and a tap on a place
- *  or a date corrects it. When nothing fits, it offers the photos that miss only one of the
- *  conditions.
+ *  matched by looks alone come first. What was understood becomes the conditions photos are
+ *  matched by, and the address corrects them. They are shown as chips, and a tap on a place or a
+ *  date corrects it. When nothing fits, it offers the photos that miss only one condition.
  */
 
-import { DAY, type Photo, ask, countPhotos, element, icon, now, preview, stopIfAborted } from "./photos";
+import { type Asked, goTo, spellAddress } from "./navigation";
+import { DAY, type Photo, ask, element, icon, make, now, openGrid, preview } from "./photos";
+
+/** The most photos the server answers a search with, where there may be more. */
+const PHOTOS_PER_SEARCH = 100;
+
+/** What photos are matched by. A condition left out lets every photo through. */
+interface Conditions {
+    looks?: string;
+    /** A town, region or country, and how far around it, in kilometers. */
+    place?: { name: string; within?: number };
+    dates?: Dates;
+}
+
+/** In seconds since 1970, from the first one until just before the last. */
+type Dates = { from: number; to?: number } | { from?: undefined; to: number };
 
 /** What the server understood of a question. */
 interface Reading {
-    /** What is left to match by looks. */
-    text: string;
-    place: string | null;
-    said_place: string | null;
+    conditions: Conditions;
+    /** The place as the question spells it. */
+    saidPlace?: string;
+    /** The places it could mean, with how many photos each has, where that is known. */
     places: { name: string; count: number | null }[];
-    /** How far around the place, in kilometers. */
-    within: number | null;
-    from: number | null;
-    to: number | null;
 }
 
-/** What the address asks for: a question, and what was corrected in its reading. */
-interface Asked {
-    question: string;
-    place: string | null;
-    dates: string | null;
-}
-
-interface Choice {
-    name: string;
-    value: string | null;
-    icon: string;
-    count?: number | null;
-}
-
-const ANY = "any";
-const chips = element<HTMLElement>("chips");
-const count = element<HTMLElement>("count");
-const closest = element<HTMLElement>("closest");
-const sheet = element<HTMLDialogElement>("sheet");
-const choices = element<HTMLElement>("choices");
-const apply = element<HTMLButtonElement>("apply");
-
-/** Reading takes a model, so a question is read once a day, as “yesterday” moves. */
-const readings = new Map<string, Reading>();
-const keyOf = (question: string) => `${Math.floor(now() / DAY)} ${question}`;
-
-export function addressOf({ question, place, dates }: Asked) {
-    const address = new URLSearchParams({ question });
-    if (place) address.set("place", place);
-    if (dates) address.set("dates", dates);
-    return `#${address}`;
-}
+/** Questions read before, by the day they were asked, as “yesterday” moves. */
+export type Readings = Map<string, Reading>;
 
 /** Shows what looks like the question at once, and narrows it down when its places and dates are read. */
-export async function answer(asked: Asked, show: (photos: Photo[]) => void, signal: AbortSignal) {
-    closest.replaceChildren();
-    const known = readings.get(keyOf(asked.question));
+export async function openQuestion(asked: Asked, readings: Readings, signal: AbortSignal) {
+    const show = openGrid(signal);
+    const chips = element("chips");
+    const closest = element("closest");
     // Stops the search by looks alone once a narrower one replaces it, or its page is left.
     const early = new AbortController();
-    signal.addEventListener("abort", () => early.abort());
-    const plain = known ? undefined : find({ text: asked.question }, early.signal);
-    // Its failure matters only when nothing narrower replaces it.
-    plain?.then(show, () => {});
-    if (!known) {
-        chips.replaceChildren(chip("looks", asked.question), waiting("place", "Place"), waiting("date", "Date"));
-        count.textContent = "Finding the place and dates";
-    }
-
-    const reading = known ?? await read(asked.question, signal);
-    stopIfAborted(signal);
-    if (!reading || !(reading.place || hasDates(reading))) {
-        const text = reading?.text || asked.question;
-        chips.replaceChildren(chip("looks", text));
-        const photos = await (plain && text === asked.question ? plain : find({ text }, signal));
-        stopIfAborted(signal);
+    signal.addEventListener("abort", () => {
         early.abort();
-        show(photos);
-        count.textContent = countPhotos(photos.length);
-        return;
+        element<HTMLDialogElement>("sheet").close();
+        chips.replaceChildren();
+        closest.replaceChildren();
+    });
+
+    const { question } = asked;
+    const asking = `${Math.floor(now() / DAY)} ${question}`;
+    let reading = readings.get(asking);
+    let plain: Promise<Photo[]> | undefined;
+    if (!reading) {
+        const progress = "Finding the place and dates";
+        chips.replaceChildren(chip("looks", question), waiting("place", "Place"), waiting("date", "Date"));
+        show([], progress);
+        plain = find({ looks: question }, early.signal);
+        // Its failure matters only when nothing narrower replaces it.
+        plain.then((photos) => show(photos, progress), () => {});
+        reading = await read(question, signal);
+        if (reading) readings.set(asking, reading);
+        // Without a reading, a question is matched by looks alone.
+        else reading = { conditions: { looks: question }, places: [] };
     }
 
-    const wanted = correct(reading, asked);
-    describe(reading, wanted, asked);
-    const photos = await find(wanted, signal);
-    stopIfAborted(signal);
+    const conditions = correct(reading.conditions, asked);
+    chips.replaceChildren(...describe(reading, conditions, asked));
+    const isPlain = routeOf(conditions) === routeOf({ looks: question });
+    const photos = await (plain && isPlain ? plain : find(conditions, signal));
     early.abort();
-    show(photos);
-    count.textContent = photos.length ? countPhotos(photos.length) : "";
-    if (!photos.length) await suggest(wanted, asked, signal);
+    show(photos, photos.length ? countFound(photos.length) : "");
+    if (!photos.length) closest.replaceChildren(...await suggest(reading.conditions, asked, signal));
 }
 
-async function read(question: string, signal: AbortSignal) {
+async function read(question: string, signal: AbortSignal): Promise<Reading | undefined> {
+    interface Answer {
+        text: string;
+        place: string | null;
+        said_place: string | null;
+        places: Reading["places"];
+        within: number | null;
+        from: number | null;
+        to: number | null;
+    }
+    const route = `/api/question?${new URLSearchParams({ text: question, now: `${now()}` })}`;
     try {
-        const route = `/api/question?${new URLSearchParams({ text: question, now: `${now()}` })}`;
-        const reading = await ask<Reading>(route, signal);
-        readings.set(keyOf(question), reading);
-        return reading;
-    } catch {
+        const { text, place, said_place, places, within, from, to } = await ask<Answer>(route, signal);
+        const conditions: Conditions = {
+            looks: text || undefined,
+            place: place ? { name: place, within: within ?? undefined } : undefined,
+            dates: from !== null ? { from, to: to ?? undefined } : to !== null ? { to } : undefined,
+        };
+        return { conditions, saidPlace: said_place ?? undefined, places };
+    } catch (error) {
+        if (signal.aborted) throw error;
         return undefined;
     }
 }
 
-type Wanted = Partial<Pick<Reading, "text" | "place" | "within" | "from" | "to">>;
-
-const hasDates = ({ from, to }: Wanted) => from != null || to != null;
-
-/** Applies what the address corrects. */
-function correct(reading: Reading, { question, place, dates }: Asked): Wanted {
-    const wanted: Wanted = { ...reading, place: place === ANY ? null : place ?? reading.place };
-    // Only the place that was read has a distance around it.
-    if (wanted.place !== reading.place) wanted.within = null;
-    if (dates === ANY) Object.assign(wanted, { from: null, to: null });
-    if (!wanted.text && !wanted.place && !hasDates(wanted)) wanted.text = question;
-    return wanted;
+/** Applies what the address corrects. Only the place that was read has a distance around it. */
+function correct({ looks, place, dates }: Conditions, asked: Asked): Conditions {
+    if (asked.place === "any") place = undefined;
+    else if (place && asked.place && asked.place.name !== place.name) place = asked.place;
+    if (asked.dates === "any") dates = undefined;
+    return looks || place || dates ? { looks, place, dates } : { looks: asked.question };
 }
 
-function find({ text, place, within, from, to }: Wanted, signal: AbortSignal) {
+function routeOf({ looks, place, dates }: Conditions) {
     const query = new URLSearchParams();
-    if (text) query.set("text", text);
-    if (place) query.set("place", place);
-    if (place && within) query.set("within", `${within}`);
-    if (from != null) query.set("from", `${from}`);
-    if (to != null) query.set("to", `${to}`);
-    return ask<Photo[]>(`/api/search?${query}`, signal);
+    if (looks) query.set("text", looks);
+    if (place) query.set("place", place.name);
+    if (place?.within) query.set("within", `${place.within}`);
+    if (dates?.from !== undefined) query.set("from", `${dates.from}`);
+    if (dates?.to !== undefined) query.set("to", `${dates.to}`);
+    return `/api/search?${query}`;
 }
+
+const find = (conditions: Conditions, signal: AbortSignal) => ask<Photo[]>(routeOf(conditions), signal);
 
 /** Lists what the photos are matched by, where a tap corrects the place or the dates. */
-function describe(reading: Reading, wanted: Wanted, asked: Asked) {
-    const found: HTMLElement[] = [];
-    if (wanted.text) found.push(chip("looks", wanted.text));
-    if (reading.place) {
-        const places = reading.places.map(({ name, count }) => ({ name, value: name, icon: "place", count }));
-        const chosen = wanted.place ?? ANY;
-        const button = chip("place", wanted.place ? spellPlace(wanted) : "Anywhere", "button");
-        button.onclick = () => choose("Place", reading.said_place, chosen, [
-            ...places,
-            { name: "Anywhere", value: ANY, icon: "anywhere" },
-        ], (place) => (location.hash = addressOf({ ...asked, place })));
-        found.push(button);
-    }
-    if (hasDates(reading)) {
-        const isDated = hasDates(wanted);
-        const button = chip("date", isDated ? spellDates(wanted) : "Any date", "button");
-        button.onclick = () => choose("Date", null, isDated ? null : ANY, [
-            { name: capitalize(spellDates(reading)), value: null, icon: "date" },
-            { name: "Any date", value: ANY, icon: "anywhere" },
-        ], (dates) => (location.hash = addressOf({ ...asked, dates })));
-        found.push(button);
-    }
-    chips.replaceChildren(...found);
+function* describe(reading: Reading, { looks, place, dates }: Conditions, asked: Asked) {
+    if (looks) yield chip("looks", looks);
+    const { conditions: read, saidPlace, places } = reading;
+    if (read.place) yield correctable("place", place ? spellPlace(place) : "Anywhere", {
+        title: "Place",
+        origin: saidPlace,
+        chosen: place?.name ?? "Anywhere",
+        choices: [
+            ...places.map((offered) => ({ ...offered, icon: "place", asked: { ...asked, place: offered } })),
+            { name: "Anywhere", icon: "anywhere", asked: { ...asked, place: "any" } },
+        ],
+    });
+    if (read.dates) yield correctable("date", dates ? spellDates(dates) : "Any date", {
+        title: "Date",
+        chosen: dates ? capitalize(spellDates(dates)) : "Any date",
+        choices: [
+            { name: capitalize(spellDates(read.dates)), icon: "date", asked: { ...asked, dates: undefined } },
+            { name: "Any date", icon: "anywhere", asked: { ...asked, dates: "any" } },
+        ],
+    });
 }
 
-function chip(kind: string, text: string, tag: "span" | "button" = "span") {
-    const chip = document.createElement(tag);
-    chip.className = `chip ${kind}`;
-    const label = document.createElement("span");
-    label.textContent = capitalize(text);
-    chip.append(icon(kind), label);
-    return chip;
+const label = (kind: string, text: string) => [icon(kind), make("span", {}, capitalize(text))];
+const chip = (kind: string, text: string) => make("span", { className: `chip ${kind}` }, ...label(kind, text));
+const waiting = (kind: string, text: string) =>
+    make("span", { className: `chip ${kind} waiting` }, ...label(kind, text));
+
+function correctable(kind: string, text: string, sheet: Sheet) {
+    const onclick = async () => {
+        const choice = await choose(sheet);
+        if (choice && choice.name !== sheet.chosen) goTo(choice.asked);
+    };
+    return make("button", { className: `chip ${kind}`, onclick }, ...label(kind, text));
 }
 
-function waiting(kind: string, text: string) {
-    const pending = chip(kind, text);
-    pending.classList.add("waiting");
-    return pending;
+/** One way to correct a condition, and what is asked with it. */
+interface Choice {
+    name: string;
+    icon: string;
+    count?: number | null;
+    asked: Asked;
 }
 
-function choose(
-    title: string,
-    origin: string | null,
-    chosen: string | null,
-    options: Choice[],
-    correct: (value: string | null) => void,
-) {
+interface Sheet {
+    title: string;
+    /** What the question said, where the choices are names for it. */
+    origin?: string;
+    /** The name of the choice that holds. */
+    chosen: string;
+    choices: Choice[];
+}
+
+/** Asks to pick one of the choices, answering none when the sheet is closed instead. */
+function choose({ title, origin, chosen, choices }: Sheet) {
+    const sheet = element<HTMLDialogElement>("sheet");
+    const apply = element("apply");
     element("sheet-title").textContent = title;
     element("sheet-origin").textContent = origin ? `From “${origin}”` : "";
-    const inputs = options.map((option) => {
-        const label = document.createElement("label");
-        const input = document.createElement("input");
-        input.type = "radio";
-        input.name = "choice";
-        input.checked = option.value === chosen;
-        input.onchange = () => (apply.textContent = invite(option));
-        const name = document.createElement("span");
-        name.textContent = option.name;
-        const photos = document.createElement("small");
-        if (option.count != null) photos.textContent = countPlace(option.count);
-        label.append(input, icon(option.icon), name, photos);
-        if (input.checked) apply.textContent = invite(option);
-        return { label, input, option };
+    return new Promise<Choice | undefined>((resolve) => {
+        let picked: Choice | undefined;
+        const pick = (choice: Choice) => {
+            picked = choice;
+            apply.textContent = choice.count == null ? "Show photos" : `Show ${countAll(choice.count)}`;
+        };
+        element("choices").replaceChildren(...choices.map((choice) => make("label", {},
+            make("input", {
+                type: "radio",
+                name: "choice",
+                checked: choice.name === chosen,
+                onchange: () => pick(choice),
+            }),
+            icon(choice.icon),
+            make("span", {}, choice.name),
+            make("small", {}, choice.count == null ? "" : countAll(choice.count)))));
+        choices.filter(({ name }) => name === chosen).forEach(pick);
+        sheet.querySelector("form")!.onsubmit = () => resolve(picked);
+        sheet.onclick = ({ target }) => {
+            if (target === sheet) sheet.close();
+        };
+        sheet.onclose = () => resolve(undefined);
+        sheet.showModal();
+        sheet.querySelector<HTMLElement>("input:checked")?.focus();
     });
-    choices.replaceChildren(...inputs.map(({ label }) => label));
-    sheet.querySelector("form")!.onsubmit = () => {
-        const picked = inputs.find(({ input }) => input.checked)?.option;
-        if (picked && picked.value !== chosen) correct(picked.value);
+}
+
+/** Offers the photos that miss only one condition, or all of them when each row would be empty. */
+async function suggest(read: Conditions, asked: Asked, signal: AbortSignal) {
+    const { looks, place, dates } = correct(read, asked);
+    const what = capitalize(looks ?? "photos");
+    const near = place ? ` ${place.within ? "near" : "in"} ${shorten(place.name)}` : "";
+    const isBetween = dates?.from !== undefined && dates.to !== undefined;
+    const when = dates ? `${isBetween ? " from" : ""} ${spellDates(dates)}` : "";
+
+    const row = async (title: string, asked: Asked) => {
+        const photos = await find(correct(read, asked), signal);
+        if (!photos.length) return [];
+        const count = make("small", {}, countFound(photos.length));
+        const previews = photos.slice(0, 3).map(preview);
+        return [make("a", { href: spellAddress(asked) }, make("strong", {}, title), count, icon("next"), ...previews)];
     };
-    sheet.showModal();
-    inputs.find(({ input }) => input.checked)?.input.focus();
-}
-
-const countPlace = (count: number) => (count === 1 ? "1 photo" : `${count} photos`);
-const invite = ({ count }: Choice) => (count == null ? "Show photos" : `Show ${countPlace(count)}`);
-
-/** Offers the photos that miss only one of the conditions, or all of them when each row would be empty. */
-async function suggest(wanted: Wanted, asked: Asked, signal: AbortSignal) {
-    const { text, place } = wanted;
-    const looks = capitalize(text || "photos");
-    const isBetween = wanted.from != null && wanted.to != null;
-    const dates = hasDates(wanted) ? `${isBetween ? " from" : ""} ${spellDates(wanted)}` : "";
-    const anyDate = { ...wanted, from: null, to: null };
-    const anywhere = { ...wanted, place: null };
-    const near = place ? ` ${wanted.within ? "near" : "in"} ${shorten(place)}` : "";
-
-    const options: { title: string; wanted: Wanted; asked: Asked }[] = [];
-    if (dates) options.push({ title: `${looks}${near}, any date`, wanted: anyDate, asked: { ...asked, dates: ANY } });
-    if (place) options.push({
-        title: `${looks}${dates}, anywhere`,
-        wanted: anywhere,
-        asked: { ...asked, place: ANY },
-    });
-    let rows = await Promise.all(options.map((option) => row(option, signal)));
-    if (options.length > 1 && text && !rows.some(Boolean)) {
-        const title = `${looks}, anywhere and any date`;
-        rows = [await row({ title, wanted: { text }, asked: { ...asked, place: ANY, dates: ANY } }, signal)];
+    let rows = (await Promise.all([
+        dates ? row(`${what}${near}, any date`, { ...asked, dates: "any" }) : [],
+        place ? row(`${what}${when}, anywhere`, { ...asked, place: "any" }) : [],
+    ])).flat();
+    if (!rows.length && looks && place && dates) {
+        rows = await row(`${what}, anywhere and any date`, { ...asked, place: "any", dates: "any" });
     }
-    stopIfAborted(signal);
-
-    const sentence = document.createElement("h2");
-    sentence.textContent = `No photos${near}${dates}`;
-    const found = rows.filter((row) => row !== undefined);
-    const lead = document.createElement("p");
-    lead.textContent = found.length ? "These are close:" : "Try describing it in other words.";
-    closest.replaceChildren(sentence, lead, ...found);
+    const lead = rows.length ? "These are close:" : "Try describing it in other words.";
+    return [make("h2", {}, `No photos${near}${when}`), make("p", {}, lead), ...rows];
 }
 
-async function row({ title, wanted, asked }: { title: string; wanted: Wanted; asked: Asked }, signal: AbortSignal) {
-    const photos = await find(wanted, signal);
-    if (!photos.length) return undefined;
-    const link = document.createElement("a");
-    link.href = addressOf(asked);
-    const name = document.createElement("strong");
-    name.textContent = title;
-    const total = document.createElement("small");
-    total.textContent = countPhotos(photos.length);
-    link.append(name, total, icon("next"), ...photos.slice(0, 3).map(preview));
-    return link;
-}
+const countAll = (count: number) => (count === 1 ? "1 photo" : `${count} photos`);
+const countFound = (count: number) => (count >= PHOTOS_PER_SEARCH ? `${count} closest photos` : countAll(count));
 
-const spellPlace = ({ place, within }: Wanted) =>
-    within ? `Within ${Math.round(within)} km of ${shorten(place!)}` : shorten(place!);
+const spellPlace = ({ name, within }: { name: string; within?: number }) =>
+    within ? `Within ${Math.round(within)} km of ${shorten(name)}` : shorten(name);
 const shorten = (place: string) => place.split(",")[0];
 const capitalize = (text: string) => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
 /** Spells dates as whole years or months where they are, like “Dec 2025 – Feb 2026” or “since 2022”. */
-function spellDates({ from, to }: Wanted) {
-    const start = new Date((from ?? 0) * 1000);
-    const end = new Date((to ?? 0) * 1000);
-    const bounds = [from != null && start, to != null && end].filter((date) => date !== false);
+function spellDates({ from, to }: Dates) {
+    const bounds = [from, to].filter((bound) => bound !== undefined).map((bound) => new Date(bound * 1000));
     const isMonths = bounds.every((date) => date.getUTCDate() === 1);
     const isYears = isMonths && bounds.every((date) => date.getUTCMonth() === 0);
     const format = new Intl.DateTimeFormat(undefined, {
@@ -272,7 +256,7 @@ function spellDates({ from, to }: Wanted) {
         day: isMonths ? undefined : "numeric",
         timeZone: "UTC",
     });
-    const last = new Date(end.getTime() - 1000);
-    if (from == null) return `until ${format.format(last)}`;
-    return to == null ? `since ${format.format(start)}` : format.formatRange(start, last);
+    if (to === undefined) return `since ${format.format(from! * 1000)}`;
+    const last = (to - 1) * 1000;
+    return from === undefined ? `until ${format.format(last)}` : format.formatRange(from * 1000, last);
 }

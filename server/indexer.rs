@@ -10,22 +10,21 @@
 //! Author: Ash Vardanian
 //! Date: December 24, 2026
 
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use forkunion as fu;
 use forkunion::prelude::*;
 use image::ImageError;
-use uform::{EncodeVerbs, Outputs};
-use ustore::{Arena, BlobsVerbs, Column, DocsVerbs, Durability, Entry, Text};
 
-use crate::files::{Changed, FILES_AT_ONCE, Key, file_key, find_photos, identify, parse_key, skip};
-use crate::library::Shown;
-use crate::photo::{Photo, decode};
-use crate::{Failure, Home};
+use crate::files::{FILES_AT_ONCE, Key, PhotoFile, find_photos, identify, skip};
+use crate::library::{Copies, Library, LibraryView, Outcome, Photo, Recalled};
+use crate::photo::decode;
+use crate::search::Search;
+use crate::{Failure, Stage, Stop};
 
 /// How many files one lookup in the store covers.
 const FILES_PER_LOOKUP: usize = 256;
@@ -33,226 +32,167 @@ const FILES_PER_LOOKUP: usize = 256;
 /// How long decoding threads sleep between looking for work, so an idle server stays idle.
 const POOL_NAP_MICROSECONDS: usize = 10_000;
 
-/// Brings the store, the index and the catalog up to date with the folders.
+/// Brings the library and its index up to date with the folders.
 pub struct Indexer<'home> {
-    home: &'home Home,
+    library: LibraryView<'home>,
+    search: &'home Search,
     executor: &'home uform::Executor,
     encoded: uform::Arena<'home>,
     decoders: fu::ThreadPool,
-    found: Arena<'static>,
-    scans: u32,
+    /// The files found damaged since the start, as only a newer server may read them.
+    damaged: HashSet<Key>,
 }
 
 impl<'home> Indexer<'home> {
-    pub fn new(home: &'home Home, executor: &'home uform::Executor) -> Result<Self, Failure> {
+    pub fn new(
+        library: &'home Library,
+        search: &'home Search,
+        executor: &'home uform::Executor,
+    ) -> Result<Self, Failure> {
         let topology = fu::Topology::new()?;
         let mut decoders = fu::ThreadPool::spawn(&topology, FILES_AT_ONCE.min(topology.logical_cores_count()?))?;
         decoders.sleep(POOL_NAP_MICROSECONDS);
         // Its threads spin from the start, and a scan may find nothing to encode.
         executor.drain(uform::Mood::Parked)?;
-        let encoded = uform::Arena::new_in(executor)?;
         Ok(Indexer {
-            home,
+            library: library.view()?,
+            search,
             executor,
-            encoded,
+            encoded: uform::Arena::new_in(executor)?,
             decoders,
-            found: Arena::new()?,
-            scans: 0,
+            damaged: HashSet::new(),
         })
     }
 
     /// Shows every photo in the folders, and counts the files that changed, as only those are read.
-    pub fn scan(&mut self) -> Result<usize, Failure> {
-        let home = self.home;
-        self.scans += 1;
-        home.catalog.progress.lock().unwrap().damaged.clear();
-        let paths = find_photos(&home.folders);
+    pub fn scan(&mut self, stop: &Stop) -> Result<usize, Failure> {
+        self.library.start_scan();
+        let paths = find_photos(self.library.folders());
         let mut changed = Vec::new();
         for paths in paths.chunks(FILES_PER_LOOKUP) {
-            self.look_up(paths, &mut changed)?;
-        }
-        home.catalog.progress.lock().unwrap().waiting = changed.len();
-
-        for changed in changed.chunks(FILES_PER_LOOKUP) {
-            let mut photos = identify(changed);
-            photos.sort_unstable_by_key(|(key, _)| *key);
-            for photos in photos.chunks(FILES_AT_ONCE) {
-                if home.stopping.load(Ordering::Relaxed) {
-                    return Ok(changed.len());
+            let files = self.measure(paths)?;
+            for (file, recalled) in self.library.recall(files)? {
+                match recalled {
+                    Recalled::Photo(photo) => self.library.show(photo, &file),
+                    Recalled::Damaged(problem) if self.damaged.contains(&file.key()) => {
+                        self.library.report(file.path, &problem);
+                    }
+                    _ => changed.push(file),
                 }
-                self.index(photos)?;
-                home.catalog.progress.lock().unwrap().waiting -= photos.len();
             }
         }
-        home.catalog
-            .photos
-            .write()
-            .unwrap()
-            .retain(|_, photo| photo.scan == self.scans);
+
+        let mut waiting = changed.len();
+        self.library.expect(waiting);
+        for files in changed.chunks(FILES_PER_LOOKUP) {
+            let mut files = identify(files);
+            files.sort_unstable_by_key(|(photo, _)| *photo);
+            for files in files.chunks(FILES_AT_ONCE) {
+                if stop.wait(Duration::ZERO) == Stage::Stopping {
+                    return Ok(changed.len());
+                }
+                self.index(files)?;
+                waiting -= files.len();
+                self.library.expect(waiting);
+            }
+        }
+        self.library.finish_scan();
         Ok(changed.len())
     }
 
-    /// Shows the photos of the files that kept their size and modification time, and lists the others.
-    fn look_up<'scan>(&mut self, paths: &'scan [PathBuf], changed: &mut Vec<Changed<'scan>>) -> Result<(), Failure> {
-        let home = self.home;
+    fn measure<'scan>(&self, paths: &'scan [PathBuf]) -> Result<Vec<PhotoFile<'scan>>, Failure> {
         let mut files = Vec::with_capacity(paths.len());
-        let mut keys = Vec::with_capacity(paths.len());
         for path in paths {
             let Some(name) = path.to_str() else {
-                home.catalog.report(&path.to_string_lossy(), "its name is not UTF-8");
+                self.library.report(&path.to_string_lossy(), "its name is not UTF-8");
                 continue;
             };
             match fs::metadata(path) {
-                Ok(metadata) => {
-                    let modified = metadata.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
-                    keys.push(file_key(name).into());
-                    files.push(Changed {
-                        path: name,
-                        size: metadata.len(),
-                        modified: modified.as_nanos() as u64,
-                    });
-                }
+                Ok(metadata) => files.push(PhotoFile {
+                    path: name,
+                    size: metadata.len(),
+                    modified: metadata
+                        .modified()?
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64,
+                }),
                 Err(error) => skip(path, &error),
             }
         }
+        Ok(files)
+    }
 
-        let columns = [
-            Column::new::<u64>("size"),
-            Column::new::<u64>("modified"),
-            Column::new::<Text>("photo"),
-            Column::new::<Text>("problem"),
-        ];
-        let rows = home
-            .library
-            .database
-            .docs_gather(home.library.files, &keys, &columns, &mut self.found)?;
-        let (sizes, times, photos, problems) = (
-            rows.scalars::<u64>(0)?,
-            rows.scalars::<u64>(1)?,
-            rows.strings(2)?,
-            rows.strings(3)?,
-        );
-        let mut unchanged = Vec::with_capacity(files.len());
-        for (row, (file, key)) in files.into_iter().zip(&keys).enumerate() {
-            let photo = photos.get(row).and_then(parse_key);
-            match photo.filter(|_| (sizes[row], times[row]) == (file.size, file.modified)) {
-                Some(_) if let Some(problem) = problems.get(row) => {
-                    home.catalog.report(file.path, &String::from_utf8_lossy(problem));
+    /// Stores and shows the photos of up to sixteen files, sorted by the keys of their photos.
+    fn index(&mut self, files: &[(Key, &PhotoFile<'_>)]) -> Result<(), Failure> {
+        let photos = self.read(files)?;
+        self.library.store(&photos)?;
+        let embedded = photos.iter().filter_map(|copies| match &copies.outcome {
+            Outcome::Decoded { embedding, .. } => Some((copies.key(), embedding)),
+            _ => None,
+        });
+        self.search.insert(embedded)?;
+
+        for copies in &photos {
+            let captured = match &copies.outcome {
+                Outcome::Known { captured } => Ok(*captured),
+                Outcome::Decoded { photo, .. } => Ok(photo.details.captured),
+                Outcome::Damaged(problem) | Outcome::Unreadable(problem) => Err(problem),
+            };
+            for (key, file) in copies.files {
+                match captured {
+                    Ok(captured) => self.library.show(Photo { key: *key, captured }, file),
+                    Err(problem) => self.library.report(file.path, problem),
                 }
-                Some(photo) => unchanged.push((photo, file, key.0.0)),
-                None => changed.push(file),
             }
-        }
-
-        keys.clear();
-        keys.extend(unchanged.iter().map(|(photo, ..)| ustore::Key::from(*photo)));
-        let captured = self.captured(&keys)?;
-        for ((photo, file, file_key), captured) in unchanged.into_iter().zip(captured) {
-            match captured {
-                Some(captured) => home.catalog.show(
-                    photo,
-                    Shown {
-                        captured,
-                        file: file_key,
-                        scan: self.scans,
-                    },
-                ),
-                None => changed.push(file),
+            if let Outcome::Damaged(_) = copies.outcome {
+                self.damaged.extend(copies.files.iter().map(|(_, file)| file.key()));
             }
         }
         Ok(())
     }
 
-    /// When each photo was taken, or nothing for one the store or the model hasn't seen.
-    fn captured(&mut self, photos: &[ustore::Key]) -> Result<Vec<Option<i64>>, Failure> {
-        let Home { library, search, .. } = self.home;
-        let database = &library.database;
-        let embedded = database.head().contains(search.embeddings, photos, &mut self.found)?;
-        let mut captured: Vec<_> = (0..photos.len()).map(|row| embedded.get(row).then_some(0)).collect();
-        let columns = [Column::new::<i64>("captured")];
-        let rows = database.docs_gather(library.photos, photos, &columns, &mut self.found)?;
-        for (captured, stored) in captured.iter_mut().zip(rows.scalars::<i64>(0)?) {
-            *captured = captured.map(|_| *stored);
-        }
-        Ok(captured)
-    }
-
-    /// Decodes, embeds and stores the photos of up to sixteen files, sorted by key.
-    fn index(&mut self, files: &[(Key, &Changed<'_>)]) -> Result<(), Failure> {
-        let home = self.home;
-        let keys: Vec<_> = files.iter().map(|(key, _)| ustore::Key::from(*key)).collect();
-        let known = self.captured(&keys)?;
-        // Copies share a key and follow the first file holding the photo.
-        let first = |row: usize| files.partition_point(|(key, _)| *key < files[row].0);
-        let mut decoded: [Option<Result<Photo, ImageError>>; FILES_AT_ONCE] = Default::default();
-        (&mut decoded[..files.len()])
+    /// Decodes and embeds the photos that aren't stored yet, each from the first of its files.
+    fn read<'scan>(&mut self, files: &'scan [(Key, &'scan PhotoFile<'scan>)]) -> Result<Vec<Copies<'scan>>, Failure> {
+        let photos: Vec<_> = files.chunk_by(|left, right| left.0 == right.0).collect();
+        let keys: Vec<_> = photos.iter().map(|copies| copies[0].0).collect();
+        let known = self.library.captured(&keys)?;
+        let mut decoded: Vec<_> = photos.iter().map(|_| None).collect();
+        (&mut decoded[..])
             .into_par_iter()
             .with_schedule(&mut self.decoders, DynamicScheduler)
-            .for_each(|photo, task, _| {
-                if known[task].is_none() && first(task) == task {
-                    *photo = Some(decode(files[task].1));
+            .for_each(|decoded, task, _| {
+                if !known.contains_key(&keys[task]) {
+                    *decoded = Some(decode(photos[task][0].1));
                 }
             })?;
         self.decoders.sleep(POOL_NAP_MICROSECONDS);
 
-        let fresh = || {
-            let photos = decoded.iter().zip(files);
-            photos.filter_map(|(photo, (key, _))| Some((*key, photo.as_ref()?.as_ref().ok()?)))
-        };
-        let pixels: Vec<&[u8]> = fresh().map(|(_, photo)| photo.pixels.as_bytes()).collect();
-        let heights: Vec<u32> = fresh().map(|(_, photo)| photo.pixels.height()).collect();
-        let widths: Vec<u32> = fresh().map(|(_, photo)| photo.pixels.width()).collect();
-        let mut stored: &[u8] = &[];
-        let mut indexed: &[f32] = &[];
+        let pixels: Vec<_> = decoded.iter().flatten().flatten().map(|photo| &photo.pixels).collect();
+        let mut embeddings = Vec::new();
         if !pixels.is_empty() {
-            let (model, scalar) = (home.search.model.on(self.executor), uform::Scalar::F32);
-            let (outputs, arena) = (Outputs::EMBEDDINGS, &mut self.encoded);
-            let encoded = model.image_encode_pixels(&pixels, &heights, &widths, outputs, scalar, arena)?;
-            let embeddings = encoded.embeddings.ok_or("the model answered no embeddings")?;
-            (stored, indexed) = (embeddings.as_bytes()?, embeddings.values()?);
+            let encoder = &self.search.encoder;
+            embeddings = encoder.embed_photos(&pixels, self.executor, &mut self.encoded)?;
             // Its threads would otherwise spin through everything that isn't encoding.
             self.executor.drain(uform::Mood::Parked)?;
         }
 
-        // Losing the newest commits to a power cut only means indexing those files again.
-        let buffered = Durability::Buffered;
-        let mut transaction = home.library.database.transaction()?;
-        for ((key, photo), embedding) in fresh().zip(stored.chunks_exact(size_of::<f32>() * home.search.dimensions)) {
-            transaction.write(home.search.embeddings, &[Entry::new(key.into(), embedding)], buffered)?;
-            home.library.write(&transaction, key, photo)?;
-        }
-        for (row, (key, file)) in files.iter().enumerate() {
-            let problem = match &decoded[first(row)] {
-                // A disk that failed may recover, so without a problem the next scan reads the file again.
-                Some(Err(ImageError::IoError(error))) if error.kind() != io::ErrorKind::UnexpectedEof => None,
-                Some(Err(problem)) => Some(problem.to_string()),
-                _ => None,
-            };
-            home.library.write_file(&transaction, *key, file, problem)?;
-        }
-        transaction.commit(buffered)?;
-        home.search.insert(fresh().map(|(key, _)| key), indexed)?;
-
-        for (row, (key, file)) in files.iter().enumerate() {
-            let captured = match &decoded[first(row)] {
-                Some(Ok(photo)) => photo.details.captured,
-                Some(Err(problem)) => {
-                    home.catalog.report(file.path, &problem.to_string());
-                    continue;
+        let mut embeddings = embeddings.into_iter();
+        let outcomes = decoded.into_iter().zip(&keys).map(|(decoded, key)| match decoded {
+            None => Outcome::Known { captured: known[key] },
+            Some(Ok(photo)) => Outcome::Decoded {
+                photo: Box::new(photo),
+                embedding: embeddings.next().expect("an embedding per photo"),
+            },
+            Some(Err(problem)) => match &problem {
+                ImageError::IoError(error) if error.kind() != ErrorKind::UnexpectedEof => {
+                    Outcome::Unreadable(problem.to_string())
                 }
-                None => known[row].expect("an unknown photo was decoded"),
-            };
-            let file = file_key(file.path);
-            home.catalog.show(
-                *key,
-                Shown {
-                    captured,
-                    file,
-                    scan: self.scans,
-                },
-            );
-        }
-        Ok(())
+                _ => Outcome::Damaged(problem.to_string()),
+            },
+        });
+        let photos = photos.iter().zip(outcomes);
+        Ok(photos.map(|(files, outcome)| Copies { files, outcome }).collect())
     }
 }
 
@@ -261,37 +201,24 @@ mod tests {
     use jiff::civil::date;
     use std::fs::File;
 
-    use ustore::Json;
-
     use super::*;
-    use crate::library::Pinned;
+    use crate::library::{Area, Limits, Pinned, Preview};
     use crate::photo::seconds_of;
-    use crate::search::{Limits, parse_embedding};
-    use crate::testing::{Scratch, board, open_home, write_photo};
+    use crate::testing::{Scratch, open_home, write_photo};
 
-    fn timeline(home: &Home, before: Option<(i64, Key)>) -> Vec<(Key, i64)> {
-        let mut page = Vec::new();
-        home.library
-            .read_timeline(&home.catalog, before, &mut page, &mut Arena::new().unwrap())
-            .unwrap();
-        page
+    fn embedding(library: &Library, photo: Key) -> Vec<f32> {
+        library.view().unwrap().embedding(photo).unwrap().unwrap()
     }
 
-    /// Searches with the embedding the store keeps of a photo.
-    fn closest(home: &Home, photo: Key) -> Vec<Key> {
-        let mut stored = Arena::new().unwrap();
-        let stored = home
-            .library
-            .database
-            .read(home.search.embeddings, &[photo.into()], &mut stored)
-            .unwrap();
-        let embedding: Vec<_> = parse_embedding(stored.get(0).unwrap()).collect();
-        let mut page = Vec::new();
+    fn closest(library: &Library, search: &Search, embedding: &[f32]) -> Vec<Key> {
         let mut arena = usearch::Arena::new().unwrap();
-        home.search
-            .find(&embedding, &Limits::default(), &home.catalog, &mut page, &mut arena)
-            .unwrap();
-        page.into_iter().map(|(key, _)| key).collect()
+        let closest = search.closest(embedding, &Limits::default(), library, &mut arena);
+        closest.unwrap().into_iter().map(|photo| photo.key).collect()
+    }
+
+    fn board(library: &Library) -> Vec<Key> {
+        let board = library.view().unwrap().board().unwrap();
+        board.into_iter().map(|photo| photo.key).collect()
     }
 
     #[test]
@@ -299,37 +226,53 @@ mod tests {
         let scratch = Scratch::new();
         scratch.write_model();
         write_photo(&scratch.join("photos/leap.jpg"), 1, Some("2024:02:29 13:00:05"));
-        let home = open_home(&scratch);
+        // Red over blue once upright, taken where and when the other photo was.
+        let turned = include_bytes!("testing.heic");
+        fs::write(scratch.join("photos/turned.heic"), turned).unwrap();
+        fs::write(scratch.join("photos/cut.heic"), &turned[..turned.len() / 2]).unwrap();
+        let (library, search) = open_home(&scratch);
         let executor = uform::Executor::default();
-        let mut indexer = Indexer::new(&home, &executor).unwrap();
-        indexer.scan().unwrap();
+        let mut indexer = Indexer::new(&library, &search, &executor).unwrap();
+        indexer.scan(&Stop::default()).unwrap();
 
-        let [(key, captured)] = timeline(&home, None)[..] else {
-            panic!("one photo was written")
-        };
-        assert_eq!(captured, seconds_of(date(2024, 2, 29).at(13, 0, 5, 0)));
-        let mut arena = Arena::new().unwrap();
-        let database = &home.library.database;
-        let details = database
-            .docs_read(home.library.photos, &[ustore::Key::from(key)], Json, &mut arena)
-            .unwrap();
-        let details: serde_json::Value = serde_json::from_slice(details.get(0).unwrap()).unwrap();
-        assert_eq!((&details["width"], &details["height"]), (&480.into(), &640.into()));
-        assert_eq!(
-            (&details["latitude"], &details["longitude"]),
-            (&(-34.6).into(), &(-58.4).into())
-        );
-        assert_eq!(details["heading"], 270.0);
-        assert_eq!(details["country"], "Argentina");
-        let taken = home.library.count_places(&home.catalog, &(0..1), &mut arena).unwrap()["Argentina"];
-        assert_eq!((taken.ever, taken.within), (1, 0));
-        for (place, count) in [("Argentina", 1), ("Uruguay", 0), ("\" || @.width > 0 || \"", 0)] {
-            let found = home.library.find_taken_at(place, &mut arena).unwrap();
-            assert_eq!(found.len(), count, "{place}");
+        let mut view = library.view().unwrap();
+        assert_eq!(view.timeline(None).unwrap().len(), 2);
+        for (name, size, grid_size) in [
+            ("leap.jpg", (480, 640), (240, 320)),
+            ("turned.heic", (64, 96), (64, 96)),
+        ] {
+            let key = identify(&[scratch.join("photos").join(name)])[0].0;
+            let details = view.details(key).unwrap().unwrap();
+            let details: serde_json::Value = serde_json::from_slice(details).unwrap();
+            assert_eq!(
+                details["captured"],
+                seconds_of(date(2024, 2, 29).at(13, 0, 5, 0)),
+                "{name}"
+            );
+            assert_eq!(
+                (&details["width"], &details["height"]),
+                (&size.0.into(), &size.1.into())
+            );
+            assert_eq!(
+                (&details["latitude"], &details["longitude"]),
+                (&(-34.6).into(), &(-58.4).into())
+            );
+            assert_eq!(details["heading"], 270.0);
+            assert_eq!(details["country"], "Argentina");
+            let grid = view.preview(key, Preview::Grid).unwrap().unwrap();
+            let grid = image::load_from_memory(grid).unwrap().into_rgb8();
+            assert_eq!(grid.dimensions(), grid_size);
+            if name == "turned.heic" {
+                let [top, bottom] = [10, 86].map(|row| grid.get_pixel(32, row).0);
+                assert!(top[0] > 200 && top[2] < 60 && bottom[0] < 60 && bottom[2] > 170);
+            }
         }
-        let grid = database.read(home.library.grids, &[key.into()], &mut arena).unwrap();
-        let grid = image::load_from_memory(grid.get(0).unwrap()).unwrap();
-        assert_eq!((grid.width(), grid.height()), (240, 320));
+        let taken = view.count_places(&(0..1)).unwrap()["Argentina"];
+        assert_eq!((taken.ever, taken.within), (2, 0));
+        for (place, count) in [("Argentina", 2), ("Uruguay", 0), ("\" || @.width > 0 || \"", 0)] {
+            let limits = view.limits(None, Some(&Area::Named(place.into()))).unwrap();
+            assert_eq!(library.newest(&limits).len(), count, "{place}");
+        }
     }
 
     #[test]
@@ -343,68 +286,69 @@ mod tests {
         fs::copy(photo("03.jpg"), photo("copy.jpg")).unwrap();
         File::open(photo("copy.jpg")).unwrap().set_modified(UNIX_EPOCH).unwrap();
         fs::write(photo("damaged.jpg"), "not a photo").unwrap();
-        let home = open_home(&scratch);
+        let (library, search) = open_home(&scratch);
         let executor = uform::Executor::default();
-        let mut indexer = Indexer::new(&home, &executor).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(timeline(&home, None).len(), 20);
+        let mut indexer = Indexer::new(&library, &search, &executor).unwrap();
+        indexer.scan(&Stop::default()).unwrap();
+        let mut view = library.view().unwrap();
+        assert_eq!(view.timeline(None).unwrap().len(), 20);
         assert_eq!(
-            home.catalog.progress.lock().unwrap().damaged[0].path,
+            library.summarize().progress.damaged[0].path,
             photo("damaged.jpg").to_str().unwrap()
         );
-        assert_eq!(indexer.scan().unwrap(), 0, "nothing changed");
-        assert_eq!(home.catalog.progress.lock().unwrap().damaged.len(), 1);
+        assert_eq!(indexer.scan(&Stop::default()).unwrap(), 0, "nothing changed");
+        assert_eq!(library.summarize().progress.damaged.len(), 1);
+        let mut restarted = Indexer::new(&library, &search, &executor).unwrap();
+        assert_eq!(
+            restarted.scan(&Stop::default()).unwrap(),
+            1,
+            "a newer server may read a damaged file"
+        );
+        assert_eq!(library.summarize().progress.damaged.len(), 1);
 
         let key = identify(&[photo("03.jpg")])[0].0;
-        assert_eq!(closest(&home, key)[0], key);
+        let embedding = embedding(&library, key);
+        assert_eq!(closest(&library, &search, &embedding)[0], key);
         fs::remove_file(photo("03.jpg")).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(timeline(&home, None).len(), 20, "the copy still holds it");
+        indexer.scan(&Stop::default()).unwrap();
+        assert_eq!(view.timeline(None).unwrap().len(), 20, "the copy still holds it");
         fs::rename(photo("copy.jpg"), scratch.join("elsewhere.jpg")).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(timeline(&home, None).len(), 19);
-        assert!(!closest(&home, key).contains(&key));
+        indexer.scan(&Stop::default()).unwrap();
+        assert_eq!(view.timeline(None).unwrap().len(), 19);
+        assert!(!closest(&library, &search, &embedding).contains(&key));
         fs::rename(scratch.join("elsewhere.jpg"), photo("copy.jpg")).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(closest(&home, key)[0], key);
+        indexer.scan(&Stop::default()).unwrap();
+        assert_eq!(closest(&library, &search, &embedding)[0], key);
 
-        let mut arena = Arena::new().unwrap();
         let [other, another] = [photo("09.jpg"), photo("01.jpg")].map(|path| identify(&[path])[0].0);
         for pinned in [other, key, another, other] {
-            let pinned = home.library.pin(&home.catalog, pinned, &mut arena).unwrap();
-            assert_eq!(pinned, Pinned::OnBoard);
+            assert_eq!(view.pin(pinned).unwrap(), Pinned::OnBoard);
         }
         assert_eq!(
-            board(&home),
+            board(&library),
             [other, key, another],
             "in the order they were first pinned"
         );
         fs::rename(photo("copy.jpg"), photo("moved.jpg")).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(board(&home), [other, key, another], "moving a file keeps its pin");
+        indexer.scan(&Stop::default()).unwrap();
+        assert_eq!(board(&library), [other, key, another], "moving a file keeps its pin");
         fs::rename(photo("moved.jpg"), scratch.join("elsewhere.jpg")).unwrap();
-        indexer.scan().unwrap();
-        assert_eq!(board(&home), [other, another]);
-        let hidden = home.library.pin(&home.catalog, key, &mut arena).unwrap();
-        assert_eq!(hidden, Pinned::NotShown);
-        let mut drawn = Vec::new();
-        home.library
-            .read_surprise(&home.catalog, &mut drawn, &mut arena)
-            .unwrap();
-        assert_eq!(drawn.len(), 19, "a deleted photo surprises nobody");
+        indexer.scan(&Stop::default()).unwrap();
+        assert_eq!(board(&library), [other, another]);
+        assert_eq!(view.pin(key).unwrap(), Pinned::NotShown);
+        assert_eq!(view.surprise().unwrap().len(), 19, "a deleted photo surprises nobody");
         fs::rename(scratch.join("elsewhere.jpg"), photo("copy.jpg")).unwrap();
-        indexer.scan().unwrap();
+        indexer.scan(&Stop::default()).unwrap();
         assert_eq!(
-            board(&home),
+            board(&library),
             [other, key, another],
             "restoring a file brings its pin back"
         );
-        home.library.unpin(other).unwrap();
-        assert_eq!(board(&home), [key, another]);
+        library.unpin(other).unwrap();
+        assert_eq!(board(&library), [key, another]);
 
-        let everything = timeline(&home, None);
-        let (captured, middle) = (everything[9].1, everything[9].0);
-        assert_eq!(timeline(&home, Some((captured, middle))), everything[10..]);
+        let everything = view.timeline(None).unwrap();
+        assert_eq!(view.timeline(Some(everything[9])).unwrap(), everything[10..]);
     }
 
     #[test]
@@ -413,28 +357,29 @@ mod tests {
         scratch.write_model();
         let photo = |seed: u32| scratch.join(&format!("photos/{seed}.jpg"));
         write_photo(&photo(0), 0, None);
-        let home = open_home(&scratch);
+        let (library, search) = open_home(&scratch);
         let executor = uform::Executor::default();
-        let mut indexer = Indexer::new(&home, &executor).unwrap();
-        indexer.scan().unwrap();
-        home.search.save(&home.library.database).unwrap();
+        let mut indexer = Indexer::new(&library, &search, &executor).unwrap();
+        indexer.scan(&Stop::default()).unwrap();
+        search.save(&library).unwrap();
         write_photo(&photo(1), 1, None);
-        indexer.scan().unwrap();
+        indexer.scan(&Stop::default()).unwrap();
         drop(indexer);
-        drop(home);
+        drop((library, search));
 
         let key = identify(&[photo(1)])[0].0;
         for lost in ["", "indexes"] {
             if !lost.is_empty() {
                 fs::remove_dir_all(scratch.join(lost)).unwrap();
             }
-            let home = open_home(&scratch);
-            Indexer::new(&home, &uform::Executor::default())
+            let (library, search) = open_home(&scratch);
+            Indexer::new(&library, &search, &uform::Executor::default())
                 .unwrap()
-                .scan()
+                .scan(&Stop::default())
                 .unwrap();
-            assert_eq!(closest(&home, key)[0], key);
-            assert_eq!(closest(&home, key).len(), 2);
+            let embedding = embedding(&library, key);
+            assert_eq!(closest(&library, &search, &embedding)[0], key);
+            assert_eq!(closest(&library, &search, &embedding).len(), 2);
         }
     }
 }

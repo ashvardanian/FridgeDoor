@@ -1,4 +1,4 @@
 target/
 node_modules/
-dist/
+build_release/
 .DS_Store

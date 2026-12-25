@@ -46,16 +46,17 @@ FridgeDoor/
 │   ├── routes.rs          answers to the browsers
 │   ├── browsers.rs        testing the whole server as browsers do
 │   ├── testing.rs         a model and photos made up for the tests
+│   ├── testing.heic       a small photo turned the way iPhones do
 │   ├── Cargo.toml         the libraries it uses
 │   └── README.md          its options and addresses
 ├── client/                the pages every browser opens
 │   ├── index.html
 │   ├── style.css
-│   ├── client.ts          moving between the pages
+│   ├── client.ts          opening the page an address asks for
+│   ├── navigation.ts      addresses, going back, and moving around with arrow keys
 │   ├── library.ts         every photo, day by day
 │   ├── question.ts        what was understood, and correcting it
-│   ├── photos.ts          what the pages share
-│   ├── remote.ts          moving around with arrow keys
+│   ├── photos.ts          previews, the photos found, and the page of one
 │   ├── fridge.webp        the drawing in the header, and a smaller one for phones
 │   └── poppins.woff2      the font of the headings, with its license
 ├── assets/                pictures that older pages still show
@@ -100,7 +101,7 @@ git clone https://github.com/ashvardanian/FridgeDoor
 cd FridgeDoor
 (cd client && npm ci && npm run build)
 (cd server && cargo build --release)
-server/target/release/fridgedoor serve --model model.safetensors ~/Pictures /Volumes/Camera
+server/target/release/fridgedoor serve --model model.safetensors --client client/build_release ~/Pictures /Volumes/Camera
 ```
 
 The model is a UForm checkpoint that reads both images and text, in the `.safetensors` format.
@@ -109,7 +110,8 @@ Open the address the server prints, and photos appear as they are indexed.
 Other devices can only connect once the server listens beyond its own machine:
 
 ```sh
-server/target/release/fridgedoor serve --model model.safetensors --address 0.0.0.0:8545 --name fridge.local ~/Pictures
+server/target/release/fridgedoor serve --model model.safetensors --client client/build_release \
+    --address 0.0.0.0:8545 --name fridge.local ~/Pictures
 ```
 
 To read questions with a language model, run one with [llama.cpp](https://github.com/ggml-org/llama.cpp) and name its address with `--reader`:
@@ -123,8 +125,9 @@ The [server's own page](server/README.md) lists every option and address.
 ## Current Limits
 
 - There are no accounts, so everyone on the network it listens to can see every photo, and pin or unpin it.
-- JPEG, PNG and WebP photos are indexed, and HEIC ones, the usual format of an iPhone, are only listed as damaged by `/api/status`.
-- Folders are scanned every ten minutes, and a file is read again only when its size or modification time changes.
+- JPEG, PNG, WebP and HEIC photos are indexed, but not raw files, videos or the moving part of Live Photos.
+- HDR photos are shown without their extra brightness.
+- Folders are scanned every ten minutes, and a file is read again only when its size or modification time changes, or after a restart if it was damaged.
 - Previews of deleted photos stay in the data folder, so a drive that is plugged in again needs no indexing.
 - Dates that depend on your life, like "the summer before we moved", are matched by looks alone.
 - People can't be found by name.

@@ -9,7 +9,7 @@
 //! - One waits for the language model, which may take seconds to read a question.
 //! - One scans the folders every ten minutes, and adds what changed.
 //!
-//! They share one [`Home`], and all of them stop once its `stopping` is set.
+//! They share the [`Library`], the [`Search`] over it and one [`Stop`], which wakes and ends them.
 //!
 //! File: server/fridgedoor.rs
 //! Author: Ash Vardanian
@@ -32,32 +32,32 @@ mod testing;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use ucall::{Batch, Batching, Interface, Request, Server, Verb};
+use ucall::{Batching, BodyDelivery, Interface, Server, Verb};
 
 use files::{find_photos, identify};
 use indexer::Indexer;
-use library::{Catalog, Library};
+use library::Library;
 use reader::Reader;
 use routes::Routes;
-use search::Search;
+use search::{Encoder, Search};
 
 const USAGE: &str = "\
-Usage: fridgedoor serve --model <file> [options] <folder>...
+Usage: fridgedoor serve --model <file> --client <folder> [options] <folder>...
        fridgedoor duplicates <folder>...
 
 Options:
   --model <file>        the UForm model that reads photos and phrases
+  --client <folder>     the built pages
   --reader <address>    a server running a language model to read questions with, as http://127.0.0.1:8080
   --address <address>   where to listen, 127.0.0.1:8545 by default, or 0.0.0.0:8545 for the whole home
   --name <name>         a name browsers may reach the server by, beside its IP address; repeat for more
-  --data <folder>       where previews and indexes are kept, ~/.fridgedoor by default
-  --client <folder>     the built pages, client/dist by default";
+  --data <folder>       where previews and indexes are kept, ~/.fridgedoor by default";
 
 /// How long new photos may wait to be noticed.
 const BETWEEN_SCANS: Duration = Duration::from_secs(600);
@@ -65,15 +65,32 @@ const BETWEEN_SCANS: Duration = Duration::from_secs(600);
 /// Anything that can go wrong, for a person to read.
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// What every thread of the server shares.
-pub struct Home {
-    pub folders: Vec<PathBuf>,
-    pub library: Library,
-    pub search: Search,
-    /// What splits questions, or nothing to do so by fixed rules.
-    pub reader: Option<Reader>,
-    pub catalog: Catalog,
-    pub stopping: AtomicBool,
+/// Asks the threads of the server to finish, waking those that wait.
+#[derive(Default)]
+pub struct Stop {
+    stage: Mutex<Stage>,
+    changed: Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Stage {
+    #[default]
+    Running,
+    Stopping,
+}
+
+impl Stop {
+    fn request(&self) {
+        *self.stage.lock().unwrap() = Stage::Stopping;
+        self.changed.notify_all();
+    }
+
+    /// Waits for a stop, but no longer than `longest`.
+    pub fn wait(&self, longest: Duration) -> Stage {
+        let stage = self.stage.lock().unwrap();
+        let is_running = |stage: &mut Stage| *stage == Stage::Running;
+        *self.changed.wait_timeout_while(stage, longest, is_running).unwrap().0
+    }
 }
 
 struct Settings {
@@ -93,7 +110,7 @@ fn main() -> ExitCode {
         Some("duplicates") => list_duplicates(&arguments.collect::<Vec<_>>()).map_err(Failure::from),
         Some("serve") => parse_settings(arguments).and_then(|settings| {
             let mut signals = Signals::new([SIGINT, SIGTERM])?;
-            serve(&settings, &mut signals, |address| println!("Open http://{address}"))
+            serve(settings, &mut signals, |address| println!("Open http://{address}"))
         }),
         _ => Err(USAGE.into()),
     };
@@ -107,160 +124,126 @@ fn main() -> ExitCode {
 }
 
 fn parse_settings(mut arguments: impl Iterator<Item = PathBuf>) -> Result<Settings, Failure> {
-    let mut model = None;
-    let mut data = None;
-    let mut settings = Settings {
-        model: PathBuf::new(),
-        reader: None,
-        address: "127.0.0.1:8545".into(),
-        names: Vec::new(),
-        data: PathBuf::new(),
-        client: "client/dist".into(),
-        folders: Vec::new(),
-    };
+    let (mut model, mut client, mut data) = (None, None, None);
+    let (mut reader, mut address) = (None, None);
+    let (mut names, mut folders) = (Vec::new(), Vec::new());
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(USAGE);
         let mut text = || value()?.into_os_string().into_string().map_err(|_| USAGE);
         match argument.to_str() {
             Some("--model") => model = Some(value()?),
-            Some("--reader") => settings.reader = Some(text()?),
-            Some("--address") => settings.address = text()?,
-            Some("--name") => settings.names.push(text()?),
+            Some("--client") => client = Some(value()?),
+            Some("--reader") => reader = Some(text()?),
+            Some("--address") => address = Some(text()?),
+            Some("--name") => names.push(text()?),
             Some("--data") => data = Some(value()?),
-            Some("--client") => settings.client = value()?,
             Some(unknown) if unknown.starts_with("--") => return Err(USAGE.into()),
             _ => {
                 let folder = argument.canonicalize();
-                let folder = folder.map_err(|error| format!("can't open {}: {error}", argument.display()))?;
-                settings.folders.push(folder);
+                folders.push(folder.map_err(|error| format!("can't open {}: {error}", argument.display()))?);
             }
         }
     }
-    settings.model = model.ok_or(USAGE)?;
-    settings.data = match data {
-        Some(data) => data,
-        None => std::env::home_dir()
-            .ok_or("no home folder to keep data in, name one with --data")?
-            .join(".fridgedoor"),
-    };
-    if settings.folders.is_empty() {
+    if folders.is_empty() {
         return Err(USAGE.into());
     }
-    Ok(settings)
+    let in_home = || std::env::home_dir().map(|home| home.join(".fridgedoor"));
+    Ok(Settings {
+        model: model.ok_or(USAGE)?,
+        reader,
+        address: address.unwrap_or_else(|| "127.0.0.1:8545".into()),
+        names,
+        data: data
+            .or_else(in_home)
+            .ok_or("no home folder to keep data in, name one with --data")?,
+        client: client.ok_or(USAGE)?,
+        folders,
+    })
 }
 
 /// Indexes and serves until a signal arrives, calling `ready` with the address once it listens.
-fn serve(settings: &Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -> Result<(), Failure> {
-    let library = Library::open(&settings.data.join("store"))?;
-    let search = Search::open(&settings.model, &settings.data.join("indexes"), &library.database)?;
-    let home = Home {
-        folders: settings.folders.clone(),
-        library,
-        search,
-        reader: settings.reader.clone().map(|address| Reader { address }),
-        catalog: Catalog::default(),
-        stopping: AtomicBool::new(false),
-    };
-
-    let routes = Routes::new(&home, &settings.names)?;
-    let client = |server: &Server<'_>, request: Request| routes.client(server, request);
-    let status = |server: &Server<'_>, request: Request| routes.status(server, request);
-    let timeline = |server: &Server<'_>, request: Request| routes.timeline(server, request);
-    let find = |server: &Server<'_>, batch: Batch<'_>| routes.search(server, batch);
-    let similar = |server: &Server<'_>, request: Request| routes.similar(server, request);
-    let photo = |server: &Server<'_>, request: Request| routes.photo(server, request);
-    let question = |server: &Server<'_>, batch: Batch<'_>| routes.question(server, batch);
-    let board = |server: &Server<'_>, request: Request| routes.board(server, request);
-    let pin = |server: &Server<'_>, request: Request| routes.pin(server, request);
-    let unpin = |server: &Server<'_>, request: Request| routes.unpin(server, request);
-    let surprise = |server: &Server<'_>, request: Request| routes.surprise(server, request);
-    let grid = |server: &Server<'_>, request: Request| routes.preview(server, request, home.library.grids);
-    let screen = |server: &Server<'_>, request: Request| routes.preview(server, request, home.library.screens);
-    let original = |server: &Server<'_>, request: Request| routes.original(server, request);
-
-    let mut folders = Vec::with_capacity(1 + settings.folders.len());
+fn serve(settings: Settings, signals: &mut Signals, ready: impl FnOnce(&str)) -> Result<(), Failure> {
+    let mut served = Vec::with_capacity(1 + settings.folders.len());
     for folder in std::iter::once(&settings.client).chain(&settings.folders) {
-        folders.push(
-            folder
-                .to_str()
-                .ok_or_else(|| format!("{} is not UTF-8", folder.display()))?,
+        let path = folder.to_str();
+        served.push(
+            path.ok_or_else(|| format!("{} is not UTF-8", folder.display()))?
+                .to_string(),
         );
     }
-    let mut server = Server::new(&[Interface::new(&settings.address).reply_directories(folders)]).map_err(|error| {
-        format!(
-            "can't serve {} at {}: {error}",
-            settings.client.display(),
-            settings.address
-        )
+    let encoder = Encoder::load(&settings.model)?;
+    let library = Library::open(&settings.data.join("store"), settings.folders, encoder.key)?;
+    let search = Search::open(encoder, &settings.data.join("indexes"), &library)?;
+    let stop = Stop::default();
+    let reader = settings.reader.map(|address| Reader { address, stop: &stop });
+    let routes = Routes::new(&library, &search, reader.as_ref(), &settings.names)?;
+    let handlers: Vec<_> = routes.handlers().collect();
+    let batch_handlers = routes.batch_handlers();
+
+    let interface = Interface::new(&settings.address).reply_directories(served);
+    let mut server = Server::new(&[interface]).map_err(|error| {
+        let client = settings.client.display();
+        format!("can't serve {client} at {}: {error}", settings.address)
     })?;
-    server.get("/", &client)?;
-    server.get("/{*path}", &client)?;
-    server.get("/api/status", &status)?;
-    server.get("/api/timeline", &timeline)?;
-    server.get("/api/similar/{key}", &similar)?;
-    server.get("/api/photos/{key}", &photo)?;
-    server.get("/api/board", &board)?;
-    server.put("/api/board/{key}", &pin)?;
-    server.delete("/api/board/{key}", &unpin)?;
-    server.get("/api/board/surprise", &surprise)?;
-    server.get("/media/{key}/grid", &grid)?;
-    server.get("/media/{key}/screen", &screen)?;
-    server.get("/media/{key}/original", &original)?;
+    for (verb, path, handler) in &handlers {
+        server.add_http_endpoint(path, *verb, BodyDelivery::Buffered, handler)?;
+    }
     let batching = Batching {
         min_size: 1,
         max_size: 32,
         max_latency: Duration::from_millis(2),
     };
-    let searches = server.add_http_pooled_batch_endpoint("/api/search", Verb::Get, batching, &find)?;
-    let questions = server.add_http_pooled_batch_endpoint("/api/question", Verb::Get, batching, &question)?;
+    let mut batches = Vec::with_capacity(batch_handlers.len());
+    for (path, handler) in &batch_handlers {
+        batches.push(server.add_http_pooled_batch_endpoint(path, Verb::Get, batching, handler)?);
+    }
     ready(server.address(0).unwrap_or(&settings.address));
 
     let signal = signals.handle();
     let server = &server;
     thread::scope(|scope| {
-        let indexing = scope.spawn(|| {
-            if let Err(error) = keep_indexing(&home) {
+        scope.spawn(|| {
+            if let Err(error) = keep_indexing(&library, &search, &stop) {
                 eprintln!("Can't index photos: {error}");
             }
         });
-        let searching = scope.spawn(move || server.take_pooled_batches(searches));
-        // On a thread of its own, as a model may take seconds.
-        let reading = scope.spawn(move || server.take_pooled_batches(questions));
+        let answering = batches.into_iter();
+        let answering: Vec<_> = answering
+            .map(|batches| scope.spawn(move || server.take_pooled_batches(batches)))
+            .collect();
         scope.spawn(|| {
+            // Ends with a signal, or once the main thread closes them.
             signals.forever().next();
-            home.stopping.store(true, Ordering::Relaxed);
+            stop.request();
             server.stop();
         });
         let served = server.take_calls(0);
 
         signal.close();
-        server.stop();
-        home.stopping.store(true, Ordering::Relaxed);
-        indexing.thread().unpark();
-        searching.join().expect("searching doesn't panic")?;
-        reading.join().expect("reading questions doesn't panic")?;
+        for thread in answering {
+            thread.join().expect("answering doesn't panic")?;
+        }
         served
     })?;
     Ok(())
 }
 
 /// Scans now and then, trying again later when the disk or an engine fails.
-fn keep_indexing(home: &Home) -> Result<(), Failure> {
+fn keep_indexing(library: &Library, search: &Search, stop: &Stop) -> Result<(), Failure> {
     let executor = uform::Executor::for_ram(&[], None, 0, 0)?;
-    let mut indexer = Indexer::new(home, &executor)?;
-    while !home.stopping.load(Ordering::Relaxed) {
-        let scanned = indexer.scan().and_then(|changed| match changed {
+    let mut indexer = Indexer::new(library, search, &executor)?;
+    loop {
+        let scanned = indexer.scan(stop).and_then(|changed| match changed {
             0 => Ok(()),
-            _ => home.search.save(&home.library.database),
+            _ => search.save(library),
         });
         if let Err(error) = scanned {
             eprintln!("Failed to index new photos: {error}");
         }
-        if !home.stopping.load(Ordering::Relaxed) {
-            thread::park_timeout(BETWEEN_SCANS);
+        if stop.wait(BETWEEN_SCANS) == Stage::Stopping {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn list_duplicates(folders: &[PathBuf]) -> io::Result<()> {

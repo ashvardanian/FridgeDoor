@@ -21,7 +21,7 @@ FROM ubuntu:26.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libavcodec62 libavformat62 libavutil60 libpng16-16t64 libswresample6 libswscale9 libturbojpeg0 libwebp7 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=client /client/dist /client
+COPY --from=client /client/build_release /client
 COPY --from=server /server/target/release/fridgedoor /usr/local/bin/
 EXPOSE 8545
 ENTRYPOINT ["fridgedoor"]

@@ -11,18 +11,22 @@ Build it from this folder, where Cargo finds which parts of the libraries to com
 cargo build --release
 ```
 
-Then run it from the root of the repository, where it finds the built pages in `client/dist`.
+Then run it from the root of the repository, and name the folder with the built pages:
+
+```sh
+server/target/release/fridgedoor serve --model <file> --client client/build_release <folder>...
+```
 
 ## Options
 
 | Option      | Default          | Meaning                              |
 | :---------- | :--------------- | :----------------------------------- |
 | `--model`   | none, required   | the model reading photos & phrases   |
+| `--client`  | none, required   | the built pages                      |
 | `--reader`  | none             | the language model reading questions |
 | `--address` | `127.0.0.1:8545` | where to listen                      |
 | `--name`    | none             | another name for the server, repeat  |
 | `--data`    | `~/.fridgedoor`  | where previews & indexes are kept    |
-| `--client`  | `client/dist`    | the built pages                      |
 
 ## Addresses
 
@@ -51,7 +55,8 @@ Then run it from the root of the repository, where it finds the built pages in `
 - Similar photos are also 100, starting with the photo itself.
 - The board is in the order photos were pinned, `PUT` pins one, `DELETE` unpins it, and both return the new board.
 - A surprise is up to 64 photos of the library.
-- Previews are 320 and 1600 pixels.
+- Previews are JPEG files of up to 320 and 1600 pixels, for every format of a photo.
+- An original is sent as it is, and few browsers can show HEIC.
 - Times are in seconds since 1970 by the camera's own clock.
 
 The reader is any server with the `/v1/chat/completions` address that can keep its answers to a JSON schema, such as the one of llama.cpp.

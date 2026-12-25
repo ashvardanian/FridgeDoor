@@ -13,10 +13,49 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use serde::{Serialize, Serializer};
 use stringzilla as sz;
 
-/// The first half of a photo's SHA-256, the same wherever the file moves.
-pub type Key = [u8; 16];
+/// The first half of a SHA-256, of a photo's contents or of a file's path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Key(pub [u8; 16]);
+
+impl Key {
+    pub fn of(bytes: &[u8]) -> Self {
+        sz::Sha256::hash(bytes).into()
+    }
+
+    /// Reads the digits that [`Key`] is displayed with.
+    pub fn parse(digits: &[u8]) -> Option<Self> {
+        let digits = str::from_utf8(digits).ok()?;
+        let key = u128::from_str_radix(digits, 16).ok()?;
+        (digits.len() == 2 * size_of::<Key>()).then(|| Key(key.to_be_bytes()))
+    }
+}
+
+impl From<sz::Sha256Digest> for Key {
+    fn from(digest: sz::Sha256Digest) -> Self {
+        Key(*digest.first_chunk().expect("a digest is longer than a key"))
+    }
+}
+
+impl From<Key> for ustore::Key {
+    fn from(key: Key) -> Self {
+        key.0.into()
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:032x}", u128::from_be_bytes(self.0))
+    }
+}
+
+impl Serialize for Key {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 /// How many files are read and hashed together, the widest that SHA-256 runs side by side.
 pub const FILES_AT_ONCE: usize = 16;
@@ -24,7 +63,7 @@ pub const FILES_AT_ONCE: usize = 16;
 /// How much of each file is in memory at a time.
 const CHUNK_BYTES: u64 = 1 << 20;
 
-const EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "heic"];
+const EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "heic", "heif"];
 
 /// Lists every photo under `folders` once, passing over hidden files, links and whatever can't be read.
 pub fn find_photos(folders: &[PathBuf]) -> Vec<PathBuf> {
@@ -101,8 +140,7 @@ pub fn identify<Photo: AsRef<Path>>(paths: &[Photo]) -> Vec<(Key, &Photo)> {
                     continue;
                 }
                 Ok(0) => {
-                    let digest = states[index].digest();
-                    photos.push((*digest.first_chunk().expect("a digest is longer than a key"), *path));
+                    photos.push((states[index].digest().into(), *path));
                 }
                 Err(error) => skip(path.as_ref(), &error),
             }
@@ -113,38 +151,24 @@ pub fn identify<Photo: AsRef<Path>>(paths: &[Photo]) -> Vec<(Key, &Photo)> {
     }
 }
 
-/// A file that is new or changed since it was last read.
-pub struct Changed<'scan> {
+/// A photo's file, as a scan found it.
+pub struct PhotoFile<'scan> {
     pub path: &'scan str,
     pub size: u64,
+    /// In nanoseconds since 1970.
     pub modified: u64,
 }
 
-impl AsRef<Path> for Changed<'_> {
-    fn as_ref(&self) -> &Path {
-        self.path.as_ref()
+impl PhotoFile<'_> {
+    /// Names the file by its path, as two files may hold the same photo.
+    pub fn key(&self) -> Key {
+        Key::of(self.path.as_bytes())
     }
 }
 
-/// Names a file by its path, as two files may hold the same photo.
-pub fn file_key(path: &str) -> Key {
-    let digest = sz::Sha256::hash(path.as_bytes());
-    *digest.first_chunk().expect("a digest is longer than a key")
-}
-
-pub fn parse_key(text: &[u8]) -> Option<Key> {
-    let digits = str::from_utf8(text)
-        .ok()
-        .filter(|digits| digits.len() == 2 * size_of::<Key>())?;
-    u128::from_str_radix(digits, 16).ok().map(u128::to_be_bytes)
-}
-
-/// Spells a key the way addresses and documents hold it.
-pub struct Digits(pub Key);
-
-impl fmt::Display for Digits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:032x}", u128::from_be_bytes(self.0))
+impl AsRef<Path> for PhotoFile<'_> {
+    fn as_ref(&self) -> &Path {
+        self.path.as_ref()
     }
 }
 
@@ -172,7 +196,7 @@ mod tests {
         assert_eq!(photos.len(), FILES_AT_ONCE + 5);
         for (key, path) in photos {
             let digest = sz::Sha256::hash(&fs::read(path).unwrap());
-            assert_eq!(key, digest[..key.len()], "{}", path.display());
+            assert_eq!(key.0, digest[..16], "{}", path.display());
         }
         fs::remove_dir_all(&folder).unwrap();
     }

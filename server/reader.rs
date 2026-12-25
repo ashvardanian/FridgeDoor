@@ -12,7 +12,6 @@
 //! Author: Ash Vardanian
 //! Date: December 25, 2026
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::civil::{Date, date};
@@ -21,9 +20,9 @@ use serde::Deserialize;
 use serde_json::json;
 use ucall::{Client, ClientCall, ClientOptions, Completed};
 
-use crate::Failure;
 use crate::photo::EPOCH;
 use crate::question::{Dates, Said};
+use crate::{Failure, Stage, Stop};
 
 /// How long a question may take, as photos matched by looks are shown meanwhile.
 const LONGEST_READING: Duration = Duration::from_secs(30);
@@ -114,8 +113,15 @@ const SETTINGS: &str = r##"
     "temperature": 0"##;
 
 /// A server that runs the model, such as the one of llama.cpp.
-pub struct Reader {
+pub struct Reader<'home> {
     pub address: String,
+    pub stop: &'home Stop,
+}
+
+pub struct Question {
+    pub text: String,
+    /// The time by the asker's clock, in seconds since 1970.
+    pub now: i64,
 }
 
 #[derive(Deserialize)]
@@ -133,17 +139,17 @@ struct Message {
     content: String,
 }
 
-impl Reader {
-    /// Splits several questions at once, each with the time by its asker's clock, leaving out those the model failed to.
-    pub fn read(&self, questions: &[(String, i64)], stopping: &AtomicBool) -> Result<Vec<Option<Said>>, Failure> {
+impl Reader<'_> {
+    /// Splits several questions at once, leaving out those the model failed to.
+    pub fn read(&self, questions: &[Question]) -> Result<Vec<Option<Said>>, Failure> {
         let mut client = Client::new(ClientOptions {
             connections: questions.len(),
             call_timeout: LONGEST_READING,
             ..ClientOptions::default()
         })?;
         let url = format!("{}/v1/chat/completions", self.address);
-        for (position, (question, now)) in questions.iter().enumerate() {
-            let mut call = ClientCall::post(url.clone(), ask_for(question, *now).into_bytes());
+        for (position, question) in questions.iter().enumerate() {
+            let mut call = ClientCall::post(url.clone(), ask_for(question).into_bytes());
             call.headers.push(b"content-type: application/json".into());
             client.submit(call, position as u64)?;
         }
@@ -151,7 +157,7 @@ impl Reader {
         let mut completed: [Completed; 8] = Default::default();
         let mut remaining = questions.len();
         while remaining != 0 {
-            if stopping.load(Ordering::Relaxed) {
+            if self.stop.wait(Duration::ZERO) == Stage::Stopping {
                 return Err("the server is stopping".into());
             }
             for done in client.take_completed(&mut completed, BETWEEN_CHECKS)? {
@@ -174,10 +180,10 @@ fn parse_answer(body: &[u8]) -> Result<Said, String> {
     serde_json::from_str(&choice.message.content).map_err(|error| error.to_string())
 }
 
-fn ask_for(question: &str, now: i64) -> String {
+fn ask_for(question: &Question) -> String {
     let messages = json!([
-        { "role": "system", "content": format!("{INSTRUCTIONS}{}", calendar(now)) },
-        { "role": "user", "content": question },
+        { "role": "system", "content": format!("{INSTRUCTIONS}{}", calendar(question.now)) },
+        { "role": "user", "content": question.text },
     ]);
     format!(r#"{{"messages":{messages},{SETTINGS}}}"#)
 }
@@ -272,6 +278,7 @@ mod tests {
 
     #[test]
     fn settings_are_valid_json() {
-        serde_json::from_str::<serde_json::Value>(&ask_for("a \"red\" kite", 0)).unwrap();
+        let text = "a \"red\" kite".into();
+        serde_json::from_str::<serde_json::Value>(&ask_for(&Question { text, now: 0 })).unwrap();
     }
 }

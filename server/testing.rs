@@ -11,18 +11,16 @@ use std::fmt::Write;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use exif::experimental::Writer;
 use exif::{Field, In, Rational, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageEncoder, RgbImage};
-use ustore::Arena;
 
-use crate::Home;
-use crate::files::Key;
-use crate::library::{Catalog, Library};
-use crate::search::Search;
+use crate::files::{Key, PhotoFile};
+use crate::library::{Library, Photo};
+use crate::search::{Encoder, Search};
 
 /// A folder of its own for one test, removed when dropped.
 pub struct Scratch(PathBuf);
@@ -163,29 +161,20 @@ fn write_exif(taken: &str) -> Vec<u8> {
     file.into_inner()
 }
 
-pub fn open_home(scratch: &Scratch) -> Home {
-    let library = Library::open(&scratch.join("store")).unwrap();
-    let search = Search::open(
-        &scratch.join("model.safetensors"),
-        &scratch.join("indexes"),
-        &library.database,
-    )
-    .unwrap();
+pub fn open_home(scratch: &Scratch) -> (Library, Search) {
+    let encoder = Encoder::load(&scratch.join("model.safetensors")).unwrap();
     let folders = vec![scratch.join("photos")];
-    Home {
-        folders,
-        library,
-        search,
-        reader: None,
-        catalog: Catalog::default(),
-        stopping: AtomicBool::new(false),
-    }
+    let library = Library::open(&scratch.join("store"), folders, encoder.key).unwrap();
+    let search = Search::open(encoder, &scratch.join("indexes"), &library).unwrap();
+    (library, search)
 }
 
-pub fn board(home: &Home) -> Vec<Key> {
-    let mut page = Vec::new();
-    home.library
-        .read_board(&home.catalog, &mut page, &mut Arena::new().unwrap())
-        .unwrap();
-    page.into_iter().map(|(key, _)| key).collect()
+/// Shows a photo that is in no file.
+pub fn show(library: &Library, key: Key) {
+    let file = PhotoFile {
+        path: "",
+        size: 0,
+        modified: 0,
+    };
+    library.show(Photo { key, captured: 0 }, &file);
 }

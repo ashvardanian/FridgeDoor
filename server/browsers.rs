@@ -133,7 +133,7 @@ fn browsers_get_photos_through_their_own_pages_only() {
     let stopping = Stopping(signals.handle());
     let (listening, address) = mpsc::channel();
     thread::scope(|scope| {
-        let (stopping, settings, signals) = (stopping, &settings, &mut signals);
+        let (stopping, signals) = (stopping, &mut signals);
         scope.spawn(move || {
             serve(settings, signals, |address| {
                 listening.send(address.to_string()).unwrap()

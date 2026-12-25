@@ -29,8 +29,10 @@
     margin: 0;
 }
 
-[hidden] {
-    display: none !important;
+[hidden],
+[data-page="library"] #found,
+body:not([data-page="library"]) #library {
+    display: none;
 }
 
 a {
