@@ -122,6 +122,12 @@ llama-server --hf-repo ggml-org/gemma-4-E2B-it-GGUF:Q4_0 --no-mmproj --ctx-size 
 
 The [server's own page](server/README.md) lists every option and address.
 
+If you plan to commit, let Git check the formatting and the message first:
+
+```sh
+git config core.hooksPath .githooks
+```
+
 ## Current Limits
 
 - There are no accounts, so everyone on the network it listens to can see every photo, and pin or unpin it.

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Subjects read `<Verb>: <Capitalized summary>`, and messages credit people, never tools.
+set -u
+payload=$(grep -v '^#' "$1")
+subject=$(printf '%s\n' "$payload" | grep -vE '^[[:space:]]*$' | head -1)
+failed=0
+case "$subject" in
+Merge* | Revert* | fixup!*) ;;
+*)
+    if ! printf '%s\n' "$subject" | grep -qE '^(Add|Break|Chore|Docs|Fix|Improve|Make|Release): [A-Z]' || [ "${#subject}" -gt 72 ]; then
+        echo "commit-msg: the subject must be '<Verb>: <Capitalized summary>' in 72 characters or less, with Add, Break, Chore, Docs, Fix, Improve, Make or Release."
+        echo "            Got: ${subject:-<empty>}"
+        failed=1
+    fi
+    ;;
+esac
+if printf '%s\n' "$payload" | grep -iqE '^co-authored-by:.*(\[bot\]|<no-?reply@)|^[a-z-]+-session:|generated (with|by) '; then
+    echo "commit-msg: the message carries a tool's attribution."
+    failed=1
+fi
+exit "$failed"

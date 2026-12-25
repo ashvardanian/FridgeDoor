@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Formatting before a commit, whenever the formatter is installed.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)/server"
+if command -v cargo > /dev/null 2>&1; then
+    cargo fmt --check
+fi

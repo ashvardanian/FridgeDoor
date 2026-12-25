@@ -1,0 +1,17 @@
+root = true
+
+# Code wraps at 120 columns in every language.
+[*]
+indent_style = space
+indent_size = 4
+end_of_line = lf
+charset = utf-8
+trim_trailing_whitespace = true
+insert_final_newline = true
+max_line_length = 120
+
+[*.{yml,yaml}]
+indent_size = 2
+
+[*.md]
+max_line_length = off
